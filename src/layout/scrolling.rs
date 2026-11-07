@@ -5380,6 +5380,17 @@ impl<W: LayoutElement> Column<W> {
         }
     }
 
+    /// Enable or disable viewport-decoupling on every tile in this column.
+    ///
+    /// When a crop is set, the tiles keep their buffer dimensions invariant and
+    /// skip `xdg_toplevel.configure` in `request_fullscreen`/`request_maximized`
+    /// (see `Tile::viewport_uv_crop`), sampling the crop on the GPU instead.
+    pub fn set_viewport_decoupled(&mut self, crop: Option<[f64; 4]>) {
+        for tile in &mut self.tiles {
+            tile.set_viewport_uv_crop(crop);
+        }
+    }
+
     fn set_fullscreen(&mut self, is_fullscreen: bool) {
         if self.is_pending_fullscreen == is_fullscreen {
             return;
@@ -5390,6 +5401,9 @@ impl<W: LayoutElement> Column<W> {
         }
 
         self.is_pending_fullscreen = is_fullscreen;
+        // When viewport-decoupling is active on the tiles, update_tile_sizes()
+        // reaches Tile::request_fullscreen which skips send_pending_configure,
+        // so the client buffer stays invariant and only the UV crop animates.
         self.update_tile_sizes(true);
     }
 
@@ -5403,6 +5417,8 @@ impl<W: LayoutElement> Column<W> {
         }
 
         self.is_pending_maximized = maximize;
+        // Same viewport-decoupling contract as set_fullscreen(): gated tiles
+        // skip Tile::request_maximized's configure.
         self.update_tile_sizes(true);
     }
 

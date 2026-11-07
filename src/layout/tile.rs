@@ -90,6 +90,14 @@ pub struct Tile<W: LayoutElement> {
     /// The animation of the window resizing.
     resize_animation: Option<ResizeAnimation>,
 
+    /// Viewport-decoupled UV crop `(x, y, w, h)` in normalized buffer space.
+    ///
+    /// When `Some`, the tile keeps its buffer dimensions invariant and the
+    /// render path samples only this sub-rectangle instead of sending a new
+    /// `xdg_toplevel.configure`. `[0, 0, 1, 1]` means full view; e.g.
+    /// `[0.218, 0, 0.562, 1]` is the centered 1:1 square crop.
+    viewport_uv_crop: Option<[f64; 4]>,
+
     /// The animation of a tile visually moving horizontally.
     move_x_animation: Option<MoveAnimation>,
 
@@ -217,6 +225,7 @@ impl<W: LayoutElement> Tile<W> {
             floating_preset_height_idx: None,
             open_animation: None,
             resize_animation: None,
+            viewport_uv_crop: None,
             move_x_animation: None,
             move_y_animation: None,
             alpha_animation: None,
@@ -725,6 +734,16 @@ impl<W: LayoutElement> Tile<W> {
         self.sizing_mode
     }
 
+    /// Last size requested from the client, if any.
+    pub fn requested_size(&self) -> Option<Size<i32, Logical>> {
+        self.window.requested_size()
+    }
+
+    /// Pending sizing mode as last requested from the client.
+    pub fn pending_sizing_mode(&self) -> SizingMode {
+        self.window.pending_sizing_mode()
+    }
+
     fn fullscreen_progress(&self) -> f64 {
         if let Some(resize) = &self.resize_animation {
             if let Some(anim) = &resize.fullscreen_progress {
@@ -1008,6 +1027,10 @@ impl<W: LayoutElement> Tile<W> {
         animate: bool,
         transaction: Option<Transaction>,
     ) {
+        // Viewport-decoupled path: keep the buffer invariant, crop on the GPU.
+        if self.viewport_uv_crop.is_some() {
+            return;
+        }
         self.window.request_size(
             size.to_i32_round(),
             SizingMode::Maximized,
@@ -1017,12 +1040,27 @@ impl<W: LayoutElement> Tile<W> {
     }
 
     pub fn request_fullscreen(&mut self, animate: bool, transaction: Option<Transaction>) {
+        // Viewport-decoupled path: keep the buffer invariant, crop on the GPU.
+        if self.viewport_uv_crop.is_some() {
+            return;
+        }
         self.window.request_size(
             self.view_size.to_i32_round(),
             SizingMode::Fullscreen,
             animate,
             transaction,
         );
+    }
+
+    /// Normalized UV crop `(x, y, w, h)`; `None` means the normal configure path.
+    pub fn viewport_uv_crop(&self) -> Option<[f64; 4]> {
+        self.viewport_uv_crop
+    }
+
+    /// Enable viewport decoupling with the given UV crop, or `None` to restore
+    /// the normal configure path.
+    pub fn set_viewport_uv_crop(&mut self, crop: Option<[f64; 4]>) {
+        self.viewport_uv_crop = crop;
     }
 
     pub fn min_size_nonfullscreen(&self) -> Size<f64, Logical> {
@@ -1215,10 +1253,26 @@ impl<W: LayoutElement> Tile<W> {
         // If we're not resizing, render the window itself.
         let has_border_shader = BorderRenderElement::has_shader(ctx.renderer);
         if !pushed_resize {
-            let geo = Rectangle::new(window_render_loc, window_size);
+            // Viewport-decoupled path: keep the buffer invariant and narrow the
+            // destination geometry to the active UV crop.
+            let uv_crop = self.viewport_uv_crop;
+            let geo = match uv_crop {
+                Some([x, _y, w, _h]) => {
+                    let crop_w = window_size.w * w.clamp(0., 1.);
+                    let crop_x = window_render_loc.x + window_size.w * x.clamp(0., 1.);
+                    Rectangle::new(
+                        Point::from((crop_x, window_render_loc.y)),
+                        Size::from((crop_w, window_size.h)),
+                    )
+                }
+                None => Rectangle::new(window_render_loc, window_size),
+            };
             let radius = radius.fit_to(window_size.w as f32, window_size.h as f32);
 
             let clip_shader = ClippedSurfaceRenderElement::shader(ctx.renderer).cloned();
+            // Force clipping when a UV crop is active so the full buffer is
+            // sampled through the narrowed geometry.
+            let clip_to_geometry = clip_to_geometry || uv_crop.is_some();
             let clip = |elem| match elem {
                 LayoutElementRenderElement::Wayland(elem) => {
                     // If we should clip to geometry, render a clipped window.
