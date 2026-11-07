@@ -627,6 +627,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+    use crate::animations::Kind;
 
     #[test]
     fn can_create_default_config() {
@@ -638,6 +639,30 @@ mod tests {
         let config = Config::parse_mem("").unwrap();
         assert_eq!(config.input.keyboard.repeat_delay, 600);
         assert_eq!(config.input.keyboard.repeat_rate, 25);
+    }
+
+    #[test]
+    fn default_keyboard_spring_physics_are_critically_damped() {
+        // WO-NORI-004: keyboard-driven animations must use high-stiffness,
+        // critically damped springs so keystrokes settle without a floaty tail.
+        let config = Config::parse_mem("").unwrap();
+        let expect_spring = |anim: &Animation, stiffness: u32| {
+            let Animation {
+                off,
+                kind: Kind::Spring(params),
+            } = anim
+            else {
+                panic!("expected spring animation, got {anim:?}");
+            };
+            assert!(!off);
+            assert_eq!(params.damping_ratio, 1.0);
+            assert_eq!(params.stiffness, stiffness);
+            assert_eq!(params.epsilon, 0.0001);
+        };
+        expect_spring(&config.animations.horizontal_view_movement.0, 1500);
+        expect_spring(&config.animations.window_movement.0, 1500);
+        expect_spring(&config.animations.window_resize.anim, 1500);
+        expect_spring(&config.animations.workspace_switch.0, 1800);
     }
 
     #[track_caller]
@@ -1606,7 +1631,7 @@ mod tests {
                         kind: Spring(
                             SpringParams {
                                 damping_ratio: 1.0,
-                                stiffness: 800,
+                                stiffness: 1500,
                                 epsilon: 0.0001,
                             },
                         ),
@@ -1618,7 +1643,7 @@ mod tests {
                         kind: Spring(
                             SpringParams {
                                 damping_ratio: 1.0,
-                                stiffness: 800,
+                                stiffness: 1500,
                                 epsilon: 0.0001,
                             },
                         ),

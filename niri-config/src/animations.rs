@@ -149,7 +149,7 @@ impl Default for WorkspaceSwitchAnim {
             off: false,
             kind: Kind::Spring(SpringParams {
                 damping_ratio: 1.,
-                stiffness: 1000,
+                stiffness: 1800,
                 epsilon: 0.0001,
             }),
         })
@@ -258,7 +258,7 @@ impl Default for HorizontalViewMovementAnim {
             off: false,
             kind: Kind::Spring(SpringParams {
                 damping_ratio: 1.,
-                stiffness: 800,
+                stiffness: 1500,
                 epsilon: 0.0001,
             }),
         })
@@ -290,7 +290,7 @@ impl Default for WindowMovementAnim {
             off: false,
             kind: Kind::Spring(SpringParams {
                 damping_ratio: 1.,
-                stiffness: 800,
+                stiffness: 1500,
                 epsilon: 0.0001,
             }),
         })
@@ -310,7 +310,7 @@ impl Default for WindowResizeAnim {
                 off: false,
                 kind: Kind::Spring(SpringParams {
                     damping_ratio: 1.,
-                    stiffness: 800,
+                    stiffness: 1500,
                     epsilon: 0.0001,
                 }),
             },
