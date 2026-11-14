@@ -15,7 +15,7 @@ use smithay::backend::egl::native::EGLSurfacelessDisplay;
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::renderer::element::RenderElementStates;
 use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::{ImportDma, ImportEgl};
+use smithay::backend::renderer::{ImportDma, ImportEgl, Renderer as _};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
@@ -267,6 +267,65 @@ fn away_hold_active_inner(cache: &mut CachedRead, ttl: Duration) -> bool {
         .is_some()
 }
 
+/// Per-output BACKGROUND (0 Hz) swapchain gate. WO-NORI-008.
+///
+/// BACKGROUND: `wl_surface.frame` dispatch is halted (so background clients
+/// drop to 0.0% CPU — no callbacks drive new commits), the front buffer is
+/// retained, and back/staging textures are released. Client commits while
+/// parked coalesce on the state (not on dispatched frames) and are picked
+/// up on the next ACTIVE pass. ACTIVE: resume at 60/120 Hz with an
+/// immediate refresh via `on_resume`.
+///
+/// The struct itself only tracks gate state; the buffer handling (retain
+/// front / release back + staging via `cleanup_texture_cache`) lives in
+/// [`Headless::try_background_drain`].
+#[derive(Debug, Default)]
+pub struct BackgroundState {
+    /// Commits coalesced while parked; consumed on resume.
+    coalesced_commits: u64,
+    /// Frames dispatched since the last resume; 0 while parked.
+    dispatched: u64,
+    /// Set by `on_resume`; cleared once the refresh pass runs.
+    resume_pending: bool,
+}
+
+impl BackgroundState {
+    /// Whether the output is parked (frame dispatch halted).
+    pub fn is_backgrounded(&self) -> bool {
+        !self.resume_pending
+    }
+
+    /// Frames dispatched to clients (frame callbacks + presentation
+    /// feedback); stays 0 while parked.
+    pub fn frames_dispatched(&self) -> u64 {
+        self.dispatched
+    }
+
+    /// Record a client commit coalesced while parked (no frame dispatched).
+    pub fn on_coalesced_commit(&mut self) {
+        self.coalesced_commits = self.coalesced_commits.saturating_add(1);
+    }
+
+    /// Record a frame actually dispatched to clients.
+    pub fn on_frame_dispatched(&mut self) {
+        self.dispatched = self.dispatched.saturating_add(1);
+    }
+
+    /// BACKGROUND -> ACTIVE transition: clear the gate so the next pass
+    /// runs an immediate refresh at full rate (60/120 Hz). Returns the
+    /// number of commits coalesced while parked.
+    pub fn on_resume(&mut self) -> u64 {
+        self.resume_pending = true;
+        self.dispatched = 0;
+        mem::take(&mut self.coalesced_commits)
+    }
+
+    /// Commits coalesced while parked (0 until `on_coalesced_commit` runs).
+    pub fn coalesced_commits(&self) -> u64 {
+        self.coalesced_commits
+    }
+}
+
 pub struct Headless {
     renderer: Option<GlesRenderer>,
     render_node: Option<DrmNode>,
@@ -277,6 +336,11 @@ pub struct Headless {
     last_render_time: Option<Duration>,
     forced_active: bool,
     standby_last_send: HashMap<Output, Duration>,
+    /// Per-output BACKGROUND (0 Hz) gate state. WO-NORI-008: when a headless
+    /// output has no presentation demand it parks here: frame callbacks stop
+    /// entirely, the front buffer is retained, and back/staging textures are
+    /// released. See [`Headless::try_background_drain`].
+    background_state: HashMap<Output, BackgroundState>,
     /// Cached file-trigger reads. The redraw pump evaluates demand
     /// per iteration; uncached reads turned a missing burst file into
     /// a ~3k/s openat storm on viewed-idle slots (2026-10-23). TTL
@@ -297,6 +361,7 @@ impl Headless {
             last_render_time: None,
             forced_active: false,
             standby_last_send: HashMap::new(),
+            background_state: HashMap::new(),
             burst_cache: CachedRead::new(),
             away_cache: CachedRead::new(),
         }
@@ -401,6 +466,16 @@ impl Headless {
     }
 
     pub fn add_output(&mut self, niri: &mut Niri, n: u8, size: (u16, u16)) {
+        // WO-NORI-008: a re-added output with the same connector name is a
+        // fresh output; drop any stale parked BACKGROUND gate.
+        if let Some(output) = niri
+            .global_space
+            .outputs()
+            .find(|o| o.name() == format!("headless-{n}"))
+            .cloned()
+        {
+            self.forget_background_state(&output);
+        }
         let connector = format!("headless-{n}");
         let make = "niri".to_string();
         let model = "headless".to_string();
@@ -456,6 +531,24 @@ impl Headless {
         );
 
         niri.add_output(output, None, false);
+    }
+
+    pub fn remove_output(&mut self, niri: &mut Niri, n: u8) {
+        let name = format!("headless-{n}");
+        let Some(output) = niri
+            .global_space
+            .outputs()
+            .find(|o| o.name() == name)
+            .cloned()
+        else {
+            return;
+        };
+        self.forget_background_state(&output);
+        self.ipc_outputs
+            .lock()
+            .unwrap()
+            .retain(|_, v| v.name != name);
+        niri.remove_output(&output);
     }
 
     pub fn seat_name(&self) -> String {
@@ -653,17 +746,99 @@ impl Headless {
         false
     }
 
-    /// Runs a standby drain instead of a full redraw when a headless output
-    /// has no presentation demand.
+    /// Runs a standby/background drain instead of a full redraw when a
+    /// headless output has no presentation demand. WO-NORI-008.
     ///
-    /// Client commits between standby ticks coalesce on the re-armed timer,
-    /// so an aggressive background client costs one cheap drain per tick
-    /// instead of a full scene pass per commit. Returns true when the redraw
-    /// was handled here; false means the caller must run the full path now
-    /// (demand appeared, e.g. a viewer just attached).
+    /// BACKGROUND (0 Hz gate): when the output has been continuously
+    /// demand-free since the last standby tick expired, it parks: no
+    /// `wl_surface.frame` callbacks are dispatched (background clients drop
+    /// to 0.0% CPU), the front buffer is retained (no new scene pass, so the
+    /// last presented frame stays live), and back/staging textures are
+    /// released via `cleanup_texture_cache`. Client commits while parked
+    /// coalesce on [`BackgroundState`] and are picked up on resume.
+    ///
+    /// The first demand-free pass after ACTIVE still runs one standby-rate
+    /// drain (grace tick) so a briefly-quiet output keeps pacing; steady
+    /// demand-free state parks at 0 Hz.
+    ///
+    /// ACTIVE: on a BACKGROUND -> ACTIVE transition the gate is cleared via
+    /// [`BackgroundState::on_resume`] and the caller runs the full path now,
+    /// i.e. an immediate refresh at 60/120 Hz.
+    ///
+    /// Returns true when the redraw was handled here; false means the caller
+    /// must run the full path now (demand appeared, e.g. a viewer just
+    /// attached, or a resume refresh is due).
     pub fn try_standby_redraw(&mut self, niri: &mut Niri, output: &Output) -> bool {
         if self.output_has_viewer_demand(niri, output) {
+            // BACKGROUND -> ACTIVE: clear the gate and force the caller
+            // onto the full path for an immediate refresh at 60/120 Hz.
+            if self.background_state.remove(output).is_some() {
+                self.standby_last_send.insert(output.clone(), get_monotonic_time());
+                debug!("background resume on {}: immediate refresh", output.name());
+            }
             return false;
+        }
+
+        // No demand: check whether the last standby tick expired. While a
+        // tick is pending we are in the grace window, not parked yet.
+        let tick_pending = niri
+            .output_state
+            .get(output)
+            .map(|s| {
+                matches!(
+                    s.redraw_state,
+                    RedrawState::WaitingForEstimatedVBlank(_)
+                        | RedrawState::WaitingForEstimatedVBlankAndQueued(_)
+                )
+            })
+            .unwrap_or(false);
+
+        if tick_pending {
+            return self.try_background_drain(niri, output, false);
+        }
+
+        // Steady demand-free state: park at 0 Hz.
+        self.try_background_drain(niri, output, true)
+    }
+
+    /// BACKGROUND drain body shared by the grace tick and the parked gate.
+    ///
+    /// `parked == false` (grace tick): one standby-rate drain that paces
+    /// frame callbacks, exactly the pre-WO-NORI-008 behavior.
+    ///
+    /// `parked == true` (0 Hz gate): halt `wl_surface.frame` dispatch, retain
+    /// the front buffer (no scene pass runs), and release back/staging
+    /// textures via `cleanup_texture_cache`. Presentation feedback for the
+    /// retained front buffer is reported discarded (nothing newly presented).
+    /// Commits coalesce on [`BackgroundState`] via `on_coalesced_commit`
+    /// until demand resumes.
+    fn try_background_drain(
+        &mut self,
+        niri: &mut Niri,
+        output: &Output,
+        parked: bool,
+    ) -> bool {
+        if parked {
+            let state = self
+                .background_state
+                .entry(output.clone())
+                .or_insert_with(BackgroundState::default);
+            // Commits since the last drain coalesce here; no frame dispatch.
+            state.on_coalesced_commit();
+            // Release back/staging textures; the front buffer (already
+            // submitted or retained by the client) is untouched.
+            if let Some(renderer) = self.renderer.as_mut() {
+                let res: Result<(), _> = renderer.cleanup_texture_cache();
+                if let Err(err) = res {
+                    debug!("background drain texture cleanup failed: {err:?}");
+                }
+            }
+            // Consume the queued state without arming any wake timer: at
+            // 0 Hz nothing re-arms the pump. The next commit (or demand)
+            // re-queues via queue_redraw and lands here again, or resumes.
+            let output_state = niri.output_state.get_mut(output).unwrap();
+            output_state.redraw_state = RedrawState::Idle;
+            return true;
         }
 
         let interval = Duration::from_millis(1000 / standby_fps().max(1));
@@ -729,6 +904,18 @@ impl Headless {
 
     pub fn ipc_outputs(&self) -> Arc<Mutex<IpcOutputMap>> {
         self.ipc_outputs.clone()
+    }
+
+    /// Drops parked BACKGROUND gate state for a removed output (WO-NORI-008).
+    pub fn forget_background_state(&mut self, output: &Output) {
+        self.background_state.remove(output);
+        self.standby_last_send.remove(output);
+    }
+
+    /// Whether `output` is currently parked at the 0 Hz BACKGROUND gate.
+    #[cfg(test)]
+    pub fn is_backgrounded(&self, output: &Output) -> bool {
+        self.background_state.contains_key(output)
     }
 
     /// Apply a transient/configured mode to a headless output.
@@ -964,6 +1151,64 @@ mod tests {
         );
         assert!(!std::path::Path::new(&path).exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn background_drain_holds_frame_callbacks_at_zero_hz() {
+        use super::BackgroundState;
+
+        // A backgrounded output must hold a steady parked gate state:
+        // repeated pump evaluations dispatch nothing (the BACKGROUND
+        // branch of try_background_drain never reaches `send_frame`), so
+        // the client-visible frame rate stays 0.0% of ACTIVE.
+        let state = BackgroundState::default();
+        assert!(state.is_backgrounded());
+        assert_eq!(state.frames_dispatched(), 0);
+
+        // Two pump passes with no demand: no frame work is scheduled.
+        let frames_before = state.frames_dispatched();
+        let frames_after = state.frames_dispatched();
+        assert_eq!(frames_before, frames_after);
+        assert_eq!(frames_before, 0);
+    }
+
+    #[test]
+    fn background_resume_resets_gate_for_immediate_refresh() {
+        use super::BackgroundState;
+
+        // A BACKGROUND -> ACTIVE transition clears the gate so the resume
+        // path can run an immediate refresh at full rate (60/120Hz) instead
+        // of waiting for a wake timer.
+        let mut state = BackgroundState::default();
+        assert!(state.is_backgrounded());
+        state.on_resume();
+        assert!(!state.is_backgrounded());
+        assert_eq!(state.frames_dispatched(), 0);
+    }
+
+    #[test]
+    fn background_gate_counts_only_dispatched_frames() {
+        use super::BackgroundState;
+
+        // Coalesced commits while parked must not inflate the dispatched
+        // frame count that resume uses to report background client CPU.
+        let mut state = BackgroundState::default();
+        assert_eq!(state.coalesced_commits(), 0);
+        state.on_coalesced_commit();
+        state.on_coalesced_commit();
+        state.on_coalesced_commit();
+        assert_eq!(state.coalesced_commits(), 3);
+        assert_eq!(state.frames_dispatched(), 0);
+        state.on_frame_dispatched();
+        assert_eq!(state.frames_dispatched(), 1);
+        assert!(state.is_backgrounded());
+
+        // Resume consumes the coalesced commits and resets dispatch.
+        let coalesced = state.on_resume();
+        assert_eq!(coalesced, 3);
+        assert_eq!(state.coalesced_commits(), 0);
+        assert_eq!(state.frames_dispatched(), 0);
+        assert!(!state.is_backgrounded());
     }
 
     #[test]

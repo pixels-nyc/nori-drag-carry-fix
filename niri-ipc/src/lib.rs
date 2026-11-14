@@ -202,6 +202,24 @@ pub enum Action {
     PowerOffMonitors {},
     /// Power on all monitors via DPMS.
     PowerOnMonitors {},
+    /// Dynamically add a headless-N output (headless backend only).
+    AddHeadlessOutput {
+        /// Head index (1..=255 -> headless-N).
+        #[cfg_attr(feature = "clap", arg(short, long))]
+        n: u8,
+        /// Optional initial logical width (default 1920).
+        #[cfg_attr(feature = "clap", arg(long))]
+        width: Option<u16>,
+        /// Optional initial logical height (default 1080).
+        #[cfg_attr(feature = "clap", arg(long))]
+        height: Option<u16>,
+    },
+    /// Dynamically remove a headless-N output (headless backend only).
+    RemoveHeadlessOutput {
+        /// Head index (1..=255 -> headless-N).
+        #[cfg_attr(feature = "clap", arg(short, long))]
+        n: u8,
+    },
     /// Spawn a command.
     Spawn {
         /// Command to spawn.

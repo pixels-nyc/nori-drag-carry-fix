@@ -109,6 +109,10 @@ pub enum Action {
     Suspend,
     PowerOffMonitors,
     PowerOnMonitors,
+    #[knuffel(skip)]
+    AddHeadlessOutput { n: u8, width: u16, height: u16 },
+    #[knuffel(skip)]
+    RemoveHeadlessOutput { n: u8 },
     ToggleDebugTint,
     DebugToggleOpaqueRegions,
     DebugToggleDamage,
@@ -406,6 +410,12 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::Quit { skip_confirmation } => Self::Quit(skip_confirmation),
             niri_ipc::Action::PowerOffMonitors {} => Self::PowerOffMonitors,
             niri_ipc::Action::PowerOnMonitors {} => Self::PowerOnMonitors,
+            niri_ipc::Action::AddHeadlessOutput { n, width, height } => Self::AddHeadlessOutput {
+                n,
+                width: width.unwrap_or(1920),
+                height: height.unwrap_or(1080),
+            },
+            niri_ipc::Action::RemoveHeadlessOutput { n } => Self::RemoveHeadlessOutput { n },
             niri_ipc::Action::Spawn { command } => Self::Spawn(command),
             niri_ipc::Action::SpawnSh { command } => Self::SpawnSh(command),
             niri_ipc::Action::DoScreenTransition { delay_ms } => Self::DoScreenTransition(delay_ms),

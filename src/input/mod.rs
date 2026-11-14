@@ -771,6 +771,16 @@ impl State {
             Action::PowerOnMonitors => {
                 self.niri.activate_monitors(&mut self.backend);
             }
+            Action::AddHeadlessOutput { n, width, height } => {
+                if let crate::backend::Backend::Headless(headless) = &mut self.backend {
+                    headless.add_output(&mut self.niri, n, (width, height));
+                }
+            }
+            Action::RemoveHeadlessOutput { n } => {
+                if let crate::backend::Backend::Headless(headless) = &mut self.backend {
+                    headless.remove_output(&mut self.niri, n);
+                }
+            }
             Action::ToggleDebugTint => {
                 self.backend.toggle_debug_tint();
                 self.niri.queue_redraw_all();
@@ -3734,6 +3744,17 @@ impl State {
 
             self.niri.pointer_visibility = PointerVisibility::Visible;
             self.niri.tablet_cursor_location = Some(pos);
+            let stylus_icon = self.stylus_cursor_icon();
+            if !self.niri.screenshot_ui.is_open()
+                && !matches!(
+                    self.niri.cursor_manager.cursor_image(),
+                    CursorImageStatus::Named(icon) if *icon == stylus_icon
+                )
+            {
+                self.niri
+                    .cursor_manager
+                    .set_cursor_image(CursorImageStatus::Named(stylus_icon));
+            }
         }
 
         // Redraw to update the cursor position.
@@ -3949,6 +3970,22 @@ impl State {
 
                     self.niri.pointer_visibility = PointerVisibility::Visible;
                     self.niri.tablet_cursor_location = Some(pos);
+                    {
+                        let cfg = self.niri.config.borrow();
+                        if cfg.cursor.stylus_cursor_theme.is_some() || cfg.cursor.stylus_cursor_size.is_some() {
+                            let theme = cfg
+                                .cursor
+                                .stylus_cursor_theme
+                                .as_deref()
+                                .unwrap_or(&cfg.cursor.xcursor_theme);
+                            let size = cfg.cursor.stylus_cursor_size.unwrap_or(cfg.cursor.xcursor_size);
+                            self.niri.cursor_manager.reload(theme, size);
+                        }
+                    }
+                    let stylus_icon = self.stylus_cursor_icon();
+                    self.niri
+                        .cursor_manager
+                        .set_cursor_image(CursorImageStatus::Named(stylus_icon));
                 }
                 ProximityState::Out => {
                     tool.proximity_out(self, &tablet::tool::ProximityOutEvent { serial, time });
@@ -3964,11 +4001,38 @@ impl State {
 
                     self.niri.pointer_visibility = PointerVisibility::Visible;
                     self.niri.tablet_cursor_location = None;
+                    {
+                        let cfg = self.niri.config.borrow();
+                        if cfg.cursor.stylus_cursor_theme.is_some() || cfg.cursor.stylus_cursor_size.is_some() {
+                            self.niri
+                                .cursor_manager
+                                .reload(&cfg.cursor.xcursor_theme, cfg.cursor.xcursor_size);
+                        }
+                    }
+                    self.niri
+                        .cursor_manager
+                        .set_cursor_image(CursorImageStatus::Named(CursorIcon::Default));
                 }
             }
 
             // FIXME: granular.
             self.niri.queue_redraw_all();
+        }
+    }
+
+    pub(crate) fn stylus_cursor_icon(&self) -> CursorIcon {
+        let name = self.niri.config.borrow().cursor.stylus_cursor.trim().to_ascii_lowercase();
+        match name.as_str() {
+            "crosshair" => CursorIcon::Crosshair,
+            "default" => CursorIcon::Default,
+            "pointer" => CursorIcon::Pointer,
+            "cell" => CursorIcon::Cell,
+            "grab" => CursorIcon::Grab,
+            "grabbing" => CursorIcon::Grabbing,
+            "text" => CursorIcon::Text,
+            "move" => CursorIcon::Move,
+            "all-scroll" => CursorIcon::AllScroll,
+            other => other.parse::<CursorIcon>().unwrap_or(CursorIcon::Crosshair),
         }
     }
 
