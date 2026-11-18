@@ -3347,21 +3347,19 @@ impl Niri {
             }
         }
 
-        // If the user didn't explicitly set any corners, we default to top-left.
-        let any_set = hot_corners.top_left.is_some()
-            || hot_corners.top_right.is_some()
-            || hot_corners.bottom_right.is_some()
-            || hot_corners.bottom_left.is_some();
-        if !any_set {
-            if contains(Point::new(0., 0.)) {
-                return Some(niri_config::HotCornerAction::overview());
-            }
-            return None;
-        }
+        // Top-left is active by default; setting any other corner without
+        // top-left disables the top-left default (upstream semantics).
+        // An explicit top-left (bare or with action) always wins there.
         if let Some(a) = &hot_corners.top_left {
             if contains(Point::new(0., 0.)) {
                 return Some(a.clone());
             }
+        } else if !(hot_corners.top_right.is_some()
+            || hot_corners.bottom_right.is_some()
+            || hot_corners.bottom_left.is_some())
+            && contains(Point::new(0., 0.))
+        {
+            return Some(niri_config::HotCornerAction::overview());
         }
 
         None
