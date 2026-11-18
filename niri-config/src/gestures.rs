@@ -1,14 +1,14 @@
 use crate::utils::MergeWith;
 use crate::FloatOrInt;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Gestures {
     pub dnd_edge_view_scroll: DndEdgeViewScroll,
     pub dnd_edge_workspace_switch: DndEdgeWorkspaceSwitch,
     pub hot_corners: HotCorners,
 }
 
-#[derive(knuffel::Decode, Debug, Default, Clone, Copy, PartialEq)]
+#[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
 pub struct GesturesPart {
     #[knuffel(child)]
     pub dnd_edge_view_scroll: Option<DndEdgeViewScrollPart>,
@@ -97,16 +97,52 @@ impl MergeWith<DndEdgeWorkspaceSwitchPart> for DndEdgeWorkspaceSwitch {
     }
 }
 
-#[derive(knuffel::Decode, Debug, Default, Clone, Copy, PartialEq)]
+#[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
 pub struct HotCorners {
     #[knuffel(child)]
     pub off: bool,
     #[knuffel(child)]
-    pub top_left: bool,
+    pub top_left: Option<HotCornerAction>,
     #[knuffel(child)]
-    pub top_right: bool,
+    pub top_right: Option<HotCornerAction>,
     #[knuffel(child)]
-    pub bottom_left: bool,
+    pub bottom_left: Option<HotCornerAction>,
     #[knuffel(child)]
-    pub bottom_right: bool,
+    pub bottom_right: Option<HotCornerAction>,
+}
+
+/// Action bound to a single hot corner.
+///
+/// Bare presence (`top-left` with no children) keeps the historical
+/// overview toggle. A nested action node overrides it with any bind action:
+///
+/// ```kdl
+/// hot-corners {
+///     bottom-right {
+///         spawn "pixos" "whisper" "voice-type"
+///     }
+/// }
+/// ```
+#[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
+pub struct HotCornerAction {
+    #[knuffel(children)]
+    pub actions: Vec<crate::binds::Action>,
+}
+
+impl HotCornerAction {
+    /// Historical behavior: bare corner name toggles the overview.
+    pub fn overview() -> Self {
+        Self { actions: Vec::new() }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        true
+    }
+
+    pub fn action(&self) -> crate::binds::Action {
+        self.actions
+            .first()
+            .cloned()
+            .unwrap_or(crate::binds::Action::ToggleOverview)
+    }
 }

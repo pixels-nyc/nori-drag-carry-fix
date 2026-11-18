@@ -181,6 +181,7 @@ use crate::ui::config_error_notification::ConfigErrorNotification;
 use crate::ui::exit_confirm_dialog::{ExitConfirmDialog, ExitConfirmDialogRenderElement};
 use crate::ui::hotkey_overlay::HotkeyOverlay;
 use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
+use crate::ui::zaxis_stack::{ZAxisStack, ZAxisStackRenderElement};
 use crate::ui::screen_transition::{self, ScreenTransition};
 use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
@@ -426,6 +427,7 @@ pub struct Niri {
 
     pub window_mru_ui: WindowMruUi,
     pub pending_mru_commit: Option<PendingMruCommit>,
+    pub zaxis_stack: ZAxisStack,
 
     pub pick_window: Option<async_channel::Sender<Option<MappedId>>>,
     pub pick_color: Option<async_channel::Sender<Option<niri_ipc::PickedColor>>>,
@@ -1396,6 +1398,19 @@ impl State {
         } else {
             KeyboardFocus::Layout { surface: None }
         };
+
+        // Internal ruling: while the overview is open, mirror the layout's active window
+        // into the real per-window focus flags, so IPC (`FocusedWindow`,
+        // `WindowFocusChanged`) tracks the overview selection instead of staying stuck on
+        // the window that was focused before opening the overview, or going dark when a
+        // layer-shell surface holds keyboard focus above the overview.
+        if self.niri.layout.is_overview_open() {
+            if let Some(id) = self.niri.layout.focus().map(|win| win.id()) {
+                self.niri.layout.with_windows_mut(|mapped, _| {
+                    mapped.set_is_focused(mapped.id() == id);
+                });
+            }
+        }
 
         let keyboard = self.niri.seat.get_keyboard().unwrap();
         if self.niri.keyboard_focus != focus {
@@ -2827,6 +2842,7 @@ impl Niri {
 
             window_mru_ui,
             pending_mru_commit: None,
+            zaxis_stack: ZAxisStack::new(),
 
             pick_window: None,
             pick_color: None,
@@ -3289,17 +3305,21 @@ impl Niri {
         Some((output, pos_within_output))
     }
 
-    fn is_inside_hot_corner(&self, output: &Output, pos: Point<f64, Logical>) -> bool {
+    pub fn hot_corner_at(
+        &self,
+        output: &Output,
+        pos: Point<f64, Logical>,
+    ) -> Option<niri_config::HotCornerAction> {
         let config = self.config.borrow();
         let hot_corners = output
             .user_data()
             .get::<OutputName>()
             .and_then(|name| config.outputs.find(name))
-            .and_then(|c| c.hot_corners)
-            .unwrap_or(config.gestures.hot_corners);
+            .and_then(|c| c.hot_corners.clone())
+            .unwrap_or_else(|| config.gestures.hot_corners.clone());
 
         if hot_corners.off {
-            return false;
+            return None;
         }
 
         // Use size from the ceiled output geometry, since that's what we currently use for pointer
@@ -3311,25 +3331,44 @@ impl Niri {
             Rectangle::new(corner, Size::new(1., 1.)).contains(pos)
         };
 
-        if hot_corners.top_right && contains(Point::new(size.w - 1., 0.)) {
-            return true;
+        if let Some(a) = &hot_corners.top_right {
+            if contains(Point::new(size.w - 1., 0.)) {
+                return Some(a.clone());
+            }
         }
-        if hot_corners.bottom_left && contains(Point::new(0., size.h - 1.)) {
-            return true;
+        if let Some(a) = &hot_corners.bottom_left {
+            if contains(Point::new(0., size.h - 1.)) {
+                return Some(a.clone());
+            }
         }
-        if hot_corners.bottom_right && contains(Point::new(size.w - 1., size.h - 1.)) {
-            return true;
+        if let Some(a) = &hot_corners.bottom_right {
+            if contains(Point::new(size.w - 1., size.h - 1.)) {
+                return Some(a.clone());
+            }
         }
 
         // If the user didn't explicitly set any corners, we default to top-left.
-        if (hot_corners.top_left
-            || !(hot_corners.top_right || hot_corners.bottom_right || hot_corners.bottom_left))
-            && contains(Point::new(0., 0.))
-        {
-            return true;
+        let any_set = hot_corners.top_left.is_some()
+            || hot_corners.top_right.is_some()
+            || hot_corners.bottom_right.is_some()
+            || hot_corners.bottom_left.is_some();
+        if !any_set {
+            if contains(Point::new(0., 0.)) {
+                return Some(niri_config::HotCornerAction::overview());
+            }
+            return None;
+        }
+        if let Some(a) = &hot_corners.top_left {
+            if contains(Point::new(0., 0.)) {
+                return Some(a.clone());
+            }
         }
 
-        false
+        None
+    }
+
+    fn is_inside_hot_corner(&self, output: &Output, pos: Point<f64, Logical>) -> bool {
+        self.hot_corner_at(output, pos).is_some()
     }
 
     pub fn is_sticky_obscured_under(
@@ -4321,6 +4360,19 @@ impl Niri {
         self.exit_confirm_dialog.advance_animations();
         self.screenshot_ui.advance_animations();
         self.window_mru_ui.advance_animations();
+        self.zaxis_stack.advance_animations();
+        if let Some(due) = self.zaxis_stack.poll_prewarm_due(self.clock.now_unadjusted()) {
+            let mut cmd = std::process::Command::new("atop");
+            cmd.arg("prewarm").arg("--slot").arg(due.slot.to_string());
+            if let Some(node) = due.node {
+                cmd.arg("--node").arg(node);
+            }
+            let _ = cmd
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
 
         for state in self.output_state.values_mut() {
             if let Some(transition) = &mut state.screen_transition {
@@ -4541,7 +4593,11 @@ impl Niri {
             return;
         }
 
-        // Draw the hotkey overlay on top.
+        // Z-Axis 2D stack overlay (drawn above hotkey overlay, workspace & MRU).
+        self.zaxis_stack
+            .render_output(ctx.renderer, output, &mut |elem| push(elem.into()));
+
+        // Draw the hotkey overlay.
         if let Some(element) = self.hotkey_overlay.render(ctx.renderer, output) {
             push(element.into());
         }
@@ -4876,6 +4932,7 @@ impl Niri {
             state.unfinished_animations_remain |= self.exit_confirm_dialog.are_animations_ongoing();
             state.unfinished_animations_remain |= self.screenshot_ui.are_animations_ongoing();
             state.unfinished_animations_remain |= self.window_mru_ui.are_animations_ongoing();
+            state.unfinished_animations_remain |= self.zaxis_stack.are_animations_ongoing();
             state.unfinished_animations_remain |= state.screen_transition.is_some();
 
             // Also keep redrawing if the current cursor is animated.
@@ -7284,6 +7341,7 @@ niri_render_elements! {
         SolidColor = SolidColorRenderElement,
         ScreenshotUi = ScreenshotUiRenderElement,
         WindowMruUi = WindowMruUiRenderElement<R>,
+        ZAxisStack = ZAxisStackRenderElement,
         ExitConfirmDialog = ExitConfirmDialogRenderElement,
         Texture = PrimaryGpuTextureRenderElement,
         // Used for the CPU-rendered panels.

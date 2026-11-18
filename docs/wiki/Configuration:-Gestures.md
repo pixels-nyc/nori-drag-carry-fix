@@ -112,4 +112,19 @@ gestures {
 }
 ```
 
+<sup>Since: 26.05</sup> Each corner can run any bind action instead of toggling the overview.
+A bare corner name keeps the historical overview toggle; a nested action block overrides it.
+
+```kdl
+// Bottom-right starts whisper voice typing; top-left still toggles overview.
+gestures {
+    hot-corners {
+        top-left
+        bottom-right {
+            spawn "pixos" "whisper" "voice-type"
+        }
+    }
+}
+```
+
 You can also customize hot corners per-output [in the output config](./Configuration:-Outputs.md#hot-corners).
