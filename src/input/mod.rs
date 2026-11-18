@@ -2734,20 +2734,13 @@ impl State {
 
         pointer.frame(self);
 
-        // contents_under() will return no surface when the hot corner should trigger, so
-        // pointer.motion() will set the current focus to None.
-        //
-        // A fullscreen window keeps focus even on the corner pixel, which
-        // would otherwise deaden every corner under Mod+Shift+F fullscreen.
-        // Parking in the 1px corner is unambiguous intent, so corners also
-        // fire when the focused window is fullscreen.
-        let focus_blocks_corner = pointer.current_focus().is_some()
-            && !self
-                .niri
-                .layout
-                .focus()
-                .is_some_and(|tile| tile.sizing_mode().is_fullscreen());
-        if under.hot_corner && !focus_blocks_corner {
+        // Corners fire on entry into the 1px corner pixel, regardless of
+        // pointer focus ("fire always"): parking there is unambiguous
+        // intent, and a focus gate deadens corners under covered pixels
+        // (tiled windows, fullscreen, viewer surfaces). Entry-edge
+        // latching (was_inside_hot_corner) plus grab filtering below
+        // suppress click-drag-through and move/resize grabs.
+        if under.hot_corner {
             if !was_inside_hot_corner
                 && pointer
                     .with_grab(|_, grab| grab_allows_hot_corner(grab))
@@ -2841,33 +2834,26 @@ impl State {
 
         pointer.frame(self);
 
-        // contents_under() will return no surface when the hot corner should trigger, so
-        // pointer.motion() will set the current focus to None.
-        //
-        // A fullscreen window keeps focus even on the corner pixel, which
-        // would otherwise deaden every corner under Mod+Shift+F fullscreen.
-        // Parking in the 1px corner is unambiguous intent, so corners also
-        // fire when the focused window is fullscreen.
-        let focus_blocks_corner = pointer.current_focus().is_some()
-            && !self
-                .niri
-                .layout
-                .focus()
-                .is_some_and(|tile| tile.sizing_mode().is_fullscreen());
-        if under.hot_corner && !focus_blocks_corner {
+        // Corners fire on entry into the 1px corner pixel, regardless of
+        // pointer focus ("fire always"): parking there is unambiguous
+        // intent, and a focus gate deadens corners under covered pixels
+        // (tiled windows, fullscreen, viewer surfaces). Entry-edge
+        // latching (was_inside_hot_corner) plus grab filtering below
+        // suppress click-drag-through and move/resize grabs.
+        if under.hot_corner {
             if !was_inside_hot_corner
                 && pointer
                     .with_grab(|_, grab| grab_allows_hot_corner(grab))
                     .unwrap_or(true)
             {
-                let output = self.niri.output_under(new_pos).map(|(o, _)| o);
+                let output = self.niri.output_under(pos).map(|(o, _)| o);
                 if let Some(output) = output {
                     let pos_within = self
                         .niri
                         .global_space
                         .output_geometry(&output)
-                        .map(|g| new_pos - g.loc.to_f64())
-                        .unwrap_or(new_pos);
+                        .map(|g| pos - g.loc.to_f64())
+                        .unwrap_or(pos);
                     if let Some(corner) = self.niri.hot_corner_at(&output, pos_within) {
                         self.do_action(corner.action(), false);
                     }
