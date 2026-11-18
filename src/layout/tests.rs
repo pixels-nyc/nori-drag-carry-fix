@@ -4002,6 +4002,73 @@ prop_compose! {
     }
 }
 
+#[test]
+fn window_move_hold_in_overview_exits_overview() {
+    let mut options = Options::default();
+    options.overview.dnd_hold_delay_ms = 750;
+    options.overview.window_dnd_hold_delay_ms = Some(750);
+
+    let mut layout = Layout::with_options(Clock::with_time(Duration::ZERO), options);
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(2),
+            },
+            Op::ToggleOverview,
+        ],
+    );
+    assert!(layout.is_overview_open());
+
+    // Begin a window move drag and hold the pointer over a target.
+    check_ops_on_layout(
+        &mut layout,
+        [Op::InteractiveMoveBegin {
+            window: 1,
+            output_idx: 1,
+            px: 640.0,
+            py: 360.0,
+        }],
+    );
+    // Push past the drag threshold (256px) so the move actually starts, then hold still.
+    check_ops_on_layout(
+        &mut layout,
+        [Op::InteractiveMoveUpdate {
+            window: 1,
+            dx: 300.0,
+            dy: 0.0,
+            output_idx: 1,
+            px: 940.0,
+            py: 360.0,
+        }],
+    );
+    for _ in 0..12 {
+        check_ops_on_layout(
+            &mut layout,
+            [
+                Op::InteractiveMoveUpdate {
+                    window: 1,
+                    dx: 0.0,
+                    dy: 0.0,
+                    output_idx: 1,
+                    px: 940.0,
+                    py: 360.0,
+                },
+                Op::AdvanceAnimations { msec_delta: 100 },
+            ],
+        );
+    }
+
+    // Holding past the configured delay exits the overview; the drop behavior itself
+    // is unchanged (the move is still ongoing until explicitly ended).
+    assert!(!layout.is_overview_open());
+    check_ops_on_layout(&mut layout, [Op::InteractiveMoveEnd { window: 1 }]);
+}
+
 prop_compose! {
     fn arbitrary_layout_part()(
         gaps in prop::option::of(arbitrary_spacing().prop_map(FloatOrInt)),

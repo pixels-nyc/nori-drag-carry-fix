@@ -360,6 +360,8 @@ pub struct Layout<W: LayoutElement> {
     interactive_move: Option<InteractiveMoveState<W>>,
     /// Ongoing drag-and-drop operation.
     dnd: Option<DndData<W>>,
+    /// Ongoing hold-to-exit-overview for a window move drag.
+    window_dnd_hold: Option<DndHold<W>>,
     /// Clock for driving animations.
     clock: Clock,
     /// Time that we last updated render elements for.
@@ -666,7 +668,7 @@ impl Options {
         Self {
             layout: config.layout.clone(),
             animations: config.animations.clone(),
-            gestures: config.gestures,
+            gestures: config.gestures.clone(),
             overview: config.overview,
             blur: config.blur,
             disable_resize_throttling: config.debug.disable_resize_throttling,
@@ -724,6 +726,7 @@ impl<W: LayoutElement> Layout<W> {
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
             dnd: None,
+            window_dnd_hold: None,
             clock,
             update_render_elements_time: Duration::ZERO,
             overview_open: false,
@@ -749,6 +752,7 @@ impl<W: LayoutElement> Layout<W> {
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
             dnd: None,
+            window_dnd_hold: None,
             clock,
             update_render_elements_time: Duration::ZERO,
             overview_open: false,
@@ -2648,6 +2652,17 @@ impl<W: LayoutElement> Layout<W> {
 
         let is_overview_open = self.overview_open;
 
+        // File/URI drags and window move drags share the same hold-to-exit-overview
+        // ruling, each with its own configurable delay. Read the delays before borrowing
+        // the monitor below.
+        let file_dnd_delay_ms = u64::from(self.options.overview.dnd_hold_delay_ms);
+        let window_dnd_delay_ms = u64::from(
+            self.options
+                .overview
+                .window_dnd_hold_delay_ms
+                .unwrap_or(self.options.overview.dnd_hold_delay_ms),
+        );
+
         // Scroll the view if needed.
         if let Some((output, pos_within_output, is_scrolling)) = dnd_scroll {
             if let Some(mon) = self.monitor_for_output_mut(&output) {
@@ -2668,23 +2683,38 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
 
+                let delay_ms = if is_dnd {
+                    file_dnd_delay_ms
+                } else {
+                    window_dnd_delay_ms
+                };
+                // Window move drags only participate while the overview is open;
+                // elsewhere their drop behavior stays exactly as before.
+                let hold_armed = is_dnd || is_overview_open;
+
+                let target = if scrolled || !hold_armed {
+                    None
+                } else {
+                    mon.window_under(pos_within_output)
+                        .map(|(win, _)| DndHoldTarget::Window(win.id().clone()))
+                        .or_else(|| {
+                            mon.workspace_under_narrow(pos_within_output)
+                                .map(|ws| DndHoldTarget::Workspace(ws.id()))
+                        })
+                };
+
                 if scrolled {
                     // Don't trigger DnD hold while scrolling.
                     if let Some(dnd) = &mut self.dnd {
                         dnd.hold = None;
                     }
+                    self.window_dnd_hold = None;
+                } else if !hold_armed {
+                    self.window_dnd_hold = None;
                 } else if is_dnd {
-                    let target = mon
-                        .window_under(pos_within_output)
-                        .map(|(win, _)| DndHoldTarget::Window(win.id().clone()))
-                        .or_else(|| {
-                            mon.workspace_under_narrow(pos_within_output)
-                                .map(|ws| DndHoldTarget::Workspace(ws.id()))
-                        });
-
-                    let dnd = self.dnd.as_mut().unwrap();
                     if let Some(target) = target {
                         let now = self.clock.now_unadjusted();
+                        let dnd = self.dnd.as_mut().unwrap();
                         let start_time = if let Some(hold) = &mut dnd.hold {
                             if hold.target != target {
                                 hold.start_time = now;
@@ -2699,40 +2729,39 @@ impl<W: LayoutElement> Layout<W> {
                             hold.start_time
                         };
 
-                        // Delay copied from gnome-shell.
-                        let delay = Duration::from_millis(750);
+                        let delay = Duration::from_millis(delay_ms);
                         if delay <= now.saturating_sub(start_time) {
                             let hold = dnd.hold.take().unwrap();
-
-                            // Synchronize workspace switch to overview close to get a monotonic
-                            // animation.
-                            let config = is_overview_open
-                                .then_some(self.options.animations.overview_open_close.0);
-
-                            let mon = self.monitor_for_output_mut(&output).unwrap();
-
-                            let ws_idx = match hold.target {
-                                DndHoldTarget::Window(id) => mon
-                                    .workspaces
-                                    .iter_mut()
-                                    .position(|ws| ws.activate_window(&id))
-                                    .unwrap(),
-                                DndHoldTarget::Workspace(id) => mon.idx_of_ws(id).unwrap(),
-                            };
-
-                            mon.dnd_scroll_gesture_end();
-                            mon.activate_workspace_with_anim_config(ws_idx, config);
-
-                            self.focus_output(&output);
-
-                            if is_overview_open {
-                                self.close_overview();
-                            }
+                            self.activate_hold_target(hold, &output, is_overview_open);
                         }
                     } else {
                         // No target, reset the hold timer.
-                        dnd.hold = None;
+                        self.dnd.as_mut().unwrap().hold = None;
                     }
+                } else if let Some(target) = target {
+                    let now = self.clock.now_unadjusted();
+                    let start_time = if let Some(hold) = &mut self.window_dnd_hold {
+                        if hold.target != target {
+                            hold.start_time = now;
+                        }
+                        hold.target = target;
+                        hold.start_time
+                    } else {
+                        let hold = self.window_dnd_hold.insert(DndHold {
+                            start_time: now,
+                            target,
+                        });
+                        hold.start_time
+                    };
+
+                    let delay = Duration::from_millis(delay_ms);
+                    if delay <= now.saturating_sub(start_time) {
+                        let hold = self.window_dnd_hold.take().unwrap();
+                        self.activate_hold_target(hold, &output, is_overview_open);
+                    }
+                } else {
+                    // No target, reset the hold timer.
+                    self.window_dnd_hold = None;
                 }
             }
         }
@@ -4170,6 +4199,8 @@ impl<W: LayoutElement> Layout<W> {
             unreachable!()
         };
 
+        self.window_dnd_hold = None;
+
         for mon in self.monitors_mut() {
             mon.dnd_scroll_gesture_end();
         }
@@ -4411,6 +4442,7 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     pub fn dnd_end(&mut self) {
+        self.window_dnd_hold = None;
         if self.dnd.is_none() {
             return;
         }
@@ -4423,6 +4455,36 @@ impl<W: LayoutElement> Layout<W> {
 
         for ws in self.workspaces_mut() {
             ws.dnd_scroll_gesture_end();
+        }
+    }
+
+    fn activate_hold_target(
+        &mut self,
+        hold: DndHold<W>,
+        output: &Output,
+        is_overview_open: bool,
+    ) {
+        // Synchronize workspace switch to overview close to get a monotonic animation.
+        let config = is_overview_open.then_some(self.options.animations.overview_open_close.0);
+
+        let mon = self.monitor_for_output_mut(output).unwrap();
+
+        let ws_idx = match hold.target {
+            DndHoldTarget::Window(id) => mon
+                .workspaces
+                .iter_mut()
+                .position(|ws| ws.activate_window(&id))
+                .unwrap(),
+            DndHoldTarget::Workspace(id) => mon.idx_of_ws(id).unwrap(),
+        };
+
+        mon.dnd_scroll_gesture_end();
+        mon.activate_workspace_with_anim_config(ws_idx, config);
+
+        self.focus_output(output);
+
+        if is_overview_open {
+            self.close_overview();
         }
     }
 

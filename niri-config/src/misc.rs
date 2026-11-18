@@ -18,6 +18,9 @@ pub struct SpawnShAtStartup {
 pub struct Cursor {
     pub xcursor_theme: String,
     pub xcursor_size: u8,
+    pub stylus_cursor: String,
+    pub stylus_cursor_theme: Option<String>,
+    pub stylus_cursor_size: Option<u8>,
     pub hide_when_typing: bool,
     pub hide_after_inactive_ms: Option<u32>,
 }
@@ -27,6 +30,9 @@ impl Default for Cursor {
         Self {
             xcursor_theme: String::from("default"),
             xcursor_size: 24,
+            stylus_cursor: String::from("crosshair"),
+            stylus_cursor_theme: None,
+            stylus_cursor_size: None,
             hide_when_typing: false,
             hide_after_inactive_ms: None,
         }
@@ -39,6 +45,12 @@ pub struct CursorPart {
     pub xcursor_theme: Option<String>,
     #[knuffel(child, unwrap(argument))]
     pub xcursor_size: Option<u8>,
+    #[knuffel(child, unwrap(argument))]
+    pub stylus_cursor: Option<String>,
+    #[knuffel(child, unwrap(argument))]
+    pub stylus_cursor_theme: Option<String>,
+    #[knuffel(child, unwrap(argument))]
+    pub stylus_cursor_size: Option<u8>,
     #[knuffel(child)]
     pub hide_when_typing: Option<Flag>,
     #[knuffel(child, unwrap(argument))]
@@ -47,9 +59,9 @@ pub struct CursorPart {
 
 impl MergeWith<CursorPart> for Cursor {
     fn merge_with(&mut self, part: &CursorPart) {
-        merge_clone!((self, part), xcursor_theme, xcursor_size);
+        merge_clone!((self, part), xcursor_theme, xcursor_size, stylus_cursor);
         merge!((self, part), hide_when_typing);
-        merge_clone_opt!((self, part), hide_after_inactive_ms);
+        merge_clone_opt!((self, part), stylus_cursor_theme, stylus_cursor_size, hide_after_inactive_ms);
     }
 }
 
@@ -123,6 +135,8 @@ pub struct Overview {
     pub zoom: f64,
     pub backdrop_color: Color,
     pub workspace_shadow: WorkspaceShadow,
+    pub dnd_hold_delay_ms: u16,
+    pub window_dnd_hold_delay_ms: Option<u16>,
 }
 
 impl Default for Overview {
@@ -131,6 +145,8 @@ impl Default for Overview {
             zoom: 0.5,
             backdrop_color: DEFAULT_BACKDROP_COLOR,
             workspace_shadow: WorkspaceShadow::default(),
+            dnd_hold_delay_ms: 750,
+            window_dnd_hold_delay_ms: None,
         }
     }
 }
@@ -143,12 +159,17 @@ pub struct OverviewPart {
     pub backdrop_color: Option<Color>,
     #[knuffel(child)]
     pub workspace_shadow: Option<WorkspaceShadowPart>,
+    #[knuffel(child, unwrap(argument))]
+    pub dnd_hold_delay_ms: Option<u16>,
+    #[knuffel(child, unwrap(argument))]
+    pub window_dnd_hold_delay_ms: Option<u16>,
 }
 
 impl MergeWith<OverviewPart> for Overview {
     fn merge_with(&mut self, part: &OverviewPart) {
         merge!((self, part), zoom, workspace_shadow);
-        merge_clone!((self, part), backdrop_color);
+        merge_clone!((self, part), backdrop_color, dnd_hold_delay_ms);
+        merge_clone_opt!((self, part), window_dnd_hold_delay_ms);
     }
 }
 

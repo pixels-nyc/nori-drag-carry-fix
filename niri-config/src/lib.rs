@@ -49,7 +49,7 @@ pub use crate::appearance::*;
 pub use crate::binds::*;
 pub use crate::debug::Debug;
 pub use crate::error::{ConfigIncludeError, ConfigParseResult};
-pub use crate::gestures::Gestures;
+pub use crate::gestures::{Gestures, HotCornerAction, HotCorners};
 pub use crate::input::{Input, ModKey, ScrollMethod, TrackLayout, WarpMouseToFocusMode, Xkb};
 pub use crate::layer_rule::LayerRule;
 pub use crate::layout::*;
@@ -1248,10 +1248,26 @@ mod tests {
                         hot_corners: Some(
                             HotCorners {
                                 off: true,
-                                top_left: true,
-                                top_right: true,
-                                bottom_left: true,
-                                bottom_right: true,
+                                top_left: Some(
+                                    HotCornerAction {
+                                        actions: [],
+                                    },
+                                ),
+                                top_right: Some(
+                                    HotCornerAction {
+                                        actions: [],
+                                    },
+                                ),
+                                bottom_left: Some(
+                                    HotCornerAction {
+                                        actions: [],
+                                    },
+                                ),
+                                bottom_right: Some(
+                                    HotCornerAction {
+                                        actions: [],
+                                    },
+                                ),
                             },
                         ),
                         layout: None,
@@ -1550,6 +1566,9 @@ mod tests {
             cursor: Cursor {
                 xcursor_theme: "breeze_cursors",
                 xcursor_size: 16,
+                stylus_cursor: "crosshair",
+                stylus_cursor_theme: None,
+                stylus_cursor_size: None,
                 hide_when_typing: true,
                 hide_after_inactive_ms: Some(
                     3000,
@@ -1730,10 +1749,10 @@ mod tests {
                 },
                 hot_corners: HotCorners {
                     off: false,
-                    top_left: false,
-                    top_right: false,
-                    bottom_left: false,
-                    bottom_right: false,
+                    top_left: None,
+                    top_right: None,
+                    bottom_left: None,
+                    bottom_right: None,
                 },
             },
             overview: Overview {
@@ -1763,6 +1782,8 @@ mod tests {
                         a: 0.3137255,
                     },
                 },
+                dnd_hold_delay_ms: 750,
+                window_dnd_hold_delay_ms: None,
             },
             environment: Environment(
                 [

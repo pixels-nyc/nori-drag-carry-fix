@@ -2746,7 +2746,7 @@ impl State {
                     .with_grab(|_, grab| grab_allows_hot_corner(grab))
                     .unwrap_or(true)
             {
-                if let Some((output, pos_within_output)) = self.niri.output_under(pos) {
+                if let Some((output, pos_within_output)) = self.niri.output_under(new_pos) {
                     if let Some(corner) = self.niri.hot_corner_at(&output, pos_within_output)
                     {
                         self.do_action(corner.action(), false);
