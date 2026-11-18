@@ -2736,13 +2736,29 @@ impl State {
 
         // contents_under() will return no surface when the hot corner should trigger, so
         // pointer.motion() will set the current focus to None.
-        if under.hot_corner && pointer.current_focus().is_none() {
+        //
+        // A fullscreen window keeps focus even on the corner pixel, which
+        // would otherwise deaden every corner under Mod+Shift+F fullscreen.
+        // Parking in the 1px corner is unambiguous intent, so corners also
+        // fire when the focused window is fullscreen.
+        let focus_blocks_corner = pointer.current_focus().is_some()
+            && !self
+                .niri
+                .layout
+                .focus()
+                .is_some_and(|tile| tile.sizing_mode().is_fullscreen());
+        if under.hot_corner && !focus_blocks_corner {
             if !was_inside_hot_corner
                 && pointer
                     .with_grab(|_, grab| grab_allows_hot_corner(grab))
                     .unwrap_or(true)
             {
-                self.niri.layout.toggle_overview();
+                if let Some((output, pos_within_output)) = self.niri.output_under(pos) {
+                    if let Some(corner) = self.niri.hot_corner_at(&output, pos_within_output)
+                    {
+                        self.do_action(corner.action(), false);
+                    }
+                }
             }
             self.niri.pointer_inside_hot_corner = true;
         }
@@ -2827,13 +2843,35 @@ impl State {
 
         // contents_under() will return no surface when the hot corner should trigger, so
         // pointer.motion() will set the current focus to None.
-        if under.hot_corner && pointer.current_focus().is_none() {
+        //
+        // A fullscreen window keeps focus even on the corner pixel, which
+        // would otherwise deaden every corner under Mod+Shift+F fullscreen.
+        // Parking in the 1px corner is unambiguous intent, so corners also
+        // fire when the focused window is fullscreen.
+        let focus_blocks_corner = pointer.current_focus().is_some()
+            && !self
+                .niri
+                .layout
+                .focus()
+                .is_some_and(|tile| tile.sizing_mode().is_fullscreen());
+        if under.hot_corner && !focus_blocks_corner {
             if !was_inside_hot_corner
                 && pointer
                     .with_grab(|_, grab| grab_allows_hot_corner(grab))
                     .unwrap_or(true)
             {
-                self.niri.layout.toggle_overview();
+                let output = self.niri.output_under(new_pos).map(|(o, _)| o);
+                if let Some(output) = output {
+                    let pos_within = self
+                        .niri
+                        .global_space
+                        .output_geometry(&output)
+                        .map(|g| new_pos - g.loc.to_f64())
+                        .unwrap_or(new_pos);
+                    if let Some(corner) = self.niri.hot_corner_at(&output, pos_within) {
+                        self.do_action(corner.action(), false);
+                    }
+                }
             }
             self.niri.pointer_inside_hot_corner = true;
         }
