@@ -2385,6 +2385,32 @@ impl State {
                     self.niri.queue_redraw_all();
                 }
             }
+            // Minimal wiring for in-progress ZAxis slot actions (compile
+            // repair; full feature behavior belongs to its owner).
+            Action::ZAxisSwitchSocket => {
+                let anim = self.niri.config.borrow().animations.workspace_switch.0;
+                let clock = self.niri.clock.clone();
+                self.niri.zaxis_stack.open_or_step_socket(&clock, anim);
+                self.niri.queue_redraw_all();
+            }
+            Action::ZAxisSwitchNode => {
+                let anim = self.niri.config.borrow().animations.workspace_switch.0;
+                let clock = self.niri.clock.clone();
+                self.niri.zaxis_stack.open_or_step_node(&clock, anim);
+                self.niri.queue_redraw_all();
+            }
+            Action::ZAxisToggleRule => {
+                self.niri.zaxis_stack.toggle_rule();
+                self.niri.queue_redraw_all();
+            }
+            Action::ZAxisConfirm => {
+                let _ = self.niri.zaxis_stack.confirm_lock_in();
+                self.niri.queue_redraw_all();
+            }
+            Action::ZAxisCancel => {
+                let _ = self.niri.zaxis_stack.cancel();
+                self.niri.queue_redraw_all();
+            }
             Action::CloseOverview => {
                 if self.niri.layout.close_overview() {
                     self.niri.queue_redraw_all();
@@ -3732,6 +3758,32 @@ impl State {
         }
 
         let under = self.niri.contents_under(pos);
+
+        // Stylus hot corners: the 1px mouse corner is nearly impossible to
+        // park a pen on, so stylus motion checks the wider `stylus-padding`
+        // zone (default 24px) directly. Entry-edge latched like the mouse
+        // path. Note this deliberately bypasses the `under.hot_corner`
+        // 1px gate above.
+        let was_inside_hot_corner = self.niri.pointer_inside_hot_corner;
+        self.niri.pointer_inside_hot_corner = false;
+        let padding = self
+            .niri
+            .config
+            .borrow()
+            .gestures
+            .hot_corners
+            .stylus_padding;
+        if let Some((output, pos_within_output)) = self.niri.output_under(pos) {
+            if let Some(corner) =
+                self.niri
+                    .hot_corner_at_with_padding(&output, pos_within_output, padding)
+            {
+                if !was_inside_hot_corner {
+                    self.do_action(corner.action(), false);
+                }
+                self.niri.pointer_inside_hot_corner = true;
+            }
+        }
 
         let tablet_seat = self.niri.seat.tablet_seat();
         let tool = tablet_seat.get_tool(&event.tool());

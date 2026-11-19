@@ -49,7 +49,7 @@ pub use crate::appearance::*;
 pub use crate::binds::*;
 pub use crate::debug::Debug;
 pub use crate::error::{ConfigIncludeError, ConfigParseResult};
-pub use crate::gestures::{Gestures, HotCornerAction, HotCorners};
+pub use crate::gestures::{Gestures, HotCornerAction, HotCorners, HotCornersPart};
 pub use crate::input::{Input, ModKey, ScrollMethod, TrackLayout, WarpMouseToFocusMode, Xkb};
 pub use crate::layer_rule::LayerRule;
 pub use crate::layout::*;
@@ -673,6 +673,43 @@ mod tests {
     }
 
     #[test]
+    fn stylus_hot_corner_padding_default_and_override() {
+        // Default: forgiving 24px pocket for stylus.
+        let config = do_parse("");
+        assert_eq!(config.gestures.hot_corners.stylus_padding, 24.);
+
+        // Global override via `hot-corners { stylus-padding <px> }`.
+        let config = do_parse(
+            r#"
+            gestures {
+                hot-corners {
+                    stylus-padding 48
+                }
+            }
+            "#,
+        );
+        assert_eq!(config.gestures.hot_corners.stylus_padding, 48.);
+
+        // Per-output override replaces the global value there.
+        let config = do_parse(
+            r#"
+            output "eDP-1" {
+                hot-corners {
+                    top-left
+                    stylus-padding 8
+                }
+            }
+            "#,
+        );
+        let out = config.outputs.0.iter().find(|o| o.name == "eDP-1").unwrap();
+        let part = out.hot_corners.clone().unwrap();
+        let mut merged = config.gestures.hot_corners.clone();
+        merged.merge_with(&part);
+        assert!(merged.top_left.is_some());
+        assert_eq!(merged.stylus_padding, 8.);
+    }
+
+    #[test]
     fn parse_on_xdg_activate() {
         let parsed = do_parse(
             r#"
@@ -1246,7 +1283,7 @@ mod tests {
                         ),
                         backdrop_color: None,
                         hot_corners: Some(
-                            HotCorners {
+                            HotCornersPart {
                                 off: true,
                                 top_left: Some(
                                     HotCornerAction {
@@ -1268,6 +1305,7 @@ mod tests {
                                         actions: [],
                                     },
                                 ),
+                                stylus_padding: None,
                             },
                         ),
                         layout: None,
@@ -1753,6 +1791,7 @@ mod tests {
                     top_right: None,
                     bottom_left: None,
                     bottom_right: None,
+                    stylus_padding: 24.0,
                 },
             },
             overview: Overview {

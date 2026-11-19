@@ -16,8 +16,8 @@ use calloop::futures::Scheduler;
 use niri_config::debug::PreviewRender;
 use niri_config::output::MaxBpc;
 use niri_config::{
-    Config, FloatOrInt, Key, Modifiers, OutputName, TrackLayout, WarpMouseToFocusMode,
-    WorkspaceReference, Xkb,
+    utils::MergeWith, Config, FloatOrInt, Key, Modifiers, OutputName, TrackLayout,
+    WarpMouseToFocusMode, WorkspaceReference, Xkb,
 };
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::input::{InputTime, Keycode};
@@ -3310,13 +3310,28 @@ impl Niri {
         output: &Output,
         pos: Point<f64, Logical>,
     ) -> Option<niri_config::HotCornerAction> {
+        self.hot_corner_at_with_padding(output, pos, 0.)
+    }
+
+    /// Corner lookup with an expanded trigger zone: `extra_padding` grows
+    /// each corner's hit box by that many logical px (used for stylus,
+    /// which can't reliably park on the 1px mouse corner).
+    pub fn hot_corner_at_with_padding(
+        &self,
+        output: &Output,
+        pos: Point<f64, Logical>,
+        extra_padding: f64,
+    ) -> Option<niri_config::HotCornerAction> {
         let config = self.config.borrow();
-        let hot_corners = output
+        let mut hot_corners = config.gestures.hot_corners.clone();
+        if let Some(part) = output
             .user_data()
             .get::<OutputName>()
             .and_then(|name| config.outputs.find(name))
             .and_then(|c| c.hot_corners.clone())
-            .unwrap_or_else(|| config.gestures.hot_corners.clone());
+        {
+            hot_corners.merge_with(&part);
+        }
 
         if hot_corners.off {
             return None;
@@ -3327,8 +3342,11 @@ impl Niri {
         let geom = self.global_space.output_geometry(output).unwrap();
         let size = geom.size.to_f64();
 
+        let pad = extra_padding.max(0.);
         let contains = move |corner: Point<f64, Logical>| {
-            Rectangle::new(corner, Size::new(1., 1.)).contains(pos)
+            let origin = Point::new(corner.x - pad, corner.y - pad);
+            let extent = 1. + pad;
+            Rectangle::new(origin, Size::new(extent, extent)).contains(pos)
         };
 
         if let Some(a) = &hot_corners.top_right {

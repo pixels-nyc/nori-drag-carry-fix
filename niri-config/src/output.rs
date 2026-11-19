@@ -7,7 +7,7 @@ use knuffel::traits::ErrorSpan;
 use knuffel::Decode;
 use niri_ipc::{ConfiguredMode, HSyncPolarity, Transform, VSyncPolarity};
 
-use crate::gestures::HotCorners;
+use crate::gestures::HotCornersPart;
 use crate::{Color, FloatOrInt, LayoutPart};
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -75,7 +75,7 @@ pub struct Output {
     #[knuffel(child)]
     pub backdrop_color: Option<Color>,
     #[knuffel(child)]
-    pub hot_corners: Option<HotCorners>,
+    pub hot_corners: Option<HotCornersPart>,
     #[knuffel(child)]
     pub layout: Option<LayoutPart>,
 }

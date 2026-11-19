@@ -15,7 +15,7 @@ pub struct GesturesPart {
     #[knuffel(child)]
     pub dnd_edge_workspace_switch: Option<DndEdgeWorkspaceSwitchPart>,
     #[knuffel(child)]
-    pub hot_corners: Option<HotCorners>,
+    pub hot_corners: Option<HotCornersPart>,
 }
 
 impl MergeWith<GesturesPart> for Gestures {
@@ -25,7 +25,9 @@ impl MergeWith<GesturesPart> for Gestures {
             dnd_edge_view_scroll,
             dnd_edge_workspace_switch,
         );
-        merge_clone!((self, part), hot_corners);
+        if let Some(part) = &part.hot_corners {
+            self.hot_corners.merge_with(part);
+        }
     }
 }
 
@@ -97,8 +99,34 @@ impl MergeWith<DndEdgeWorkspaceSwitchPart> for DndEdgeWorkspaceSwitch {
     }
 }
 
-#[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HotCorners {
+    pub off: bool,
+    pub top_left: Option<HotCornerAction>,
+    pub top_right: Option<HotCornerAction>,
+    pub bottom_left: Option<HotCornerAction>,
+    pub bottom_right: Option<HotCornerAction>,
+    /// Extra trigger-zone radius (logical px) around each corner for
+    /// tablet/stylus pointers, which are harder to park on the 1px mouse
+    /// corner. Defaults to 24px; 0 keeps the 1px zone for stylus too.
+    pub stylus_padding: f64,
+}
+
+impl Default for HotCorners {
+    fn default() -> Self {
+        Self {
+            off: false,
+            top_left: None,
+            top_right: None,
+            bottom_left: None,
+            bottom_right: None,
+            stylus_padding: 24.,
+        }
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Default, Clone, PartialEq)]
+pub struct HotCornersPart {
     #[knuffel(child)]
     pub off: bool,
     #[knuffel(child)]
@@ -109,6 +137,16 @@ pub struct HotCorners {
     pub bottom_left: Option<HotCornerAction>,
     #[knuffel(child)]
     pub bottom_right: Option<HotCornerAction>,
+    #[knuffel(child, unwrap(argument))]
+    pub stylus_padding: Option<FloatOrInt<0, 65535>>,
+}
+
+impl MergeWith<HotCornersPart> for HotCorners {
+    fn merge_with(&mut self, part: &HotCornersPart) {
+        self.off |= part.off;
+        merge_clone_opt!((self, part), top_left, top_right, bottom_left, bottom_right);
+        merge!((self, part), stylus_padding);
+    }
 }
 
 /// Action bound to a single hot corner.
