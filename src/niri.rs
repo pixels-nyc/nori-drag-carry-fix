@@ -400,6 +400,8 @@ pub struct Niri {
     /// resolution mice.
     pub notified_activity_this_iteration: bool,
     pub pointer_inside_hot_corner: bool,
+    pub stylus_inside_hot_corner: bool,
+    pub last_hot_corner_trigger: Option<Duration>,
     pub pointer_constraint_position_hint: Option<Point<f64, Logical>>,
     pub tablet_cursor_location: Option<Point<f64, Logical>>,
     pub gesture_swipe_3f_cumulative: Option<(f64, f64)>,
@@ -2815,6 +2817,8 @@ impl Niri {
             pointer_inactivity_timer_got_reset: false,
             notified_activity_this_iteration: false,
             pointer_inside_hot_corner: false,
+            stylus_inside_hot_corner: false,
+            last_hot_corner_trigger: None,
             pointer_constraint_position_hint: None,
             tablet_cursor_location: None,
             gesture_swipe_3f_cumulative: None,
@@ -3322,6 +3326,25 @@ impl Niri {
         pos: Point<f64, Logical>,
         extra_padding: f64,
     ) -> Option<niri_config::HotCornerAction> {
+        let is_headless = output.name().starts_with("headless-");
+        let allow = |action: niri_config::HotCornerAction| -> Option<niri_config::HotCornerAction> {
+            // Headless slots receive forwarded virtual pointer events from the
+            // host viewer: allow local overview gestures (top-left) inside the
+            // viewed session, but suppress host-level Spawn/ZAxis corners so
+            // they never double-fire or race with the host compositor.
+            if is_headless
+                && !matches!(
+                    action.action(),
+                    niri_config::Action::ToggleOverview
+                        | niri_config::Action::OpenOverview
+                        | niri_config::Action::CloseOverview
+                )
+            {
+                None
+            } else {
+                Some(action)
+            }
+        };
         let config = self.config.borrow();
         let mut hot_corners = config.gestures.hot_corners.clone();
         if let Some(part) = output
@@ -3342,26 +3365,23 @@ impl Niri {
         let geom = self.global_space.output_geometry(output).unwrap();
         let size = geom.size.to_f64();
 
-        let pad = extra_padding.max(0.);
         let contains = move |corner: Point<f64, Logical>| {
-            let origin = Point::new(corner.x - pad, corner.y - pad);
-            let extent = 1. + pad;
-            Rectangle::new(origin, Size::new(extent, extent)).contains(pos)
+            hot_corner_rect(corner, extra_padding).contains(pos)
         };
 
         if let Some(a) = &hot_corners.top_right {
             if contains(Point::new(size.w - 1., 0.)) {
-                return Some(a.clone());
+                return allow(a.clone());
             }
         }
         if let Some(a) = &hot_corners.bottom_left {
             if contains(Point::new(0., size.h - 1.)) {
-                return Some(a.clone());
+                return allow(a.clone());
             }
         }
         if let Some(a) = &hot_corners.bottom_right {
             if contains(Point::new(size.w - 1., size.h - 1.)) {
-                return Some(a.clone());
+                return allow(a.clone());
             }
         }
 
@@ -3370,14 +3390,14 @@ impl Niri {
         // An explicit top-left (bare or with action) always wins there.
         if let Some(a) = &hot_corners.top_left {
             if contains(Point::new(0., 0.)) {
-                return Some(a.clone());
+                return allow(a.clone());
             }
         } else if !(hot_corners.top_right.is_some()
             || hot_corners.bottom_right.is_some()
             || hot_corners.bottom_left.is_some())
             && contains(Point::new(0., 0.))
         {
-            return Some(niri_config::HotCornerAction::overview());
+            return allow(niri_config::HotCornerAction::overview());
         }
 
         None
@@ -3385,6 +3405,14 @@ impl Niri {
 
     fn is_inside_hot_corner(&self, output: &Output, pos: Point<f64, Logical>) -> bool {
         self.hot_corner_at(output, pos).is_some()
+    }
+
+    /// Cooldown guard preventing rapid double-triggers on corner jitter,
+    /// stylus proximity bounce, or pointer/stylus overlap.
+    pub fn should_fire_hot_corner(&mut self) -> bool {
+        const HOT_CORNER_COOLDOWN: Duration = Duration::from_millis(500);
+        let now = self.clock.now_unadjusted();
+        check_hot_corner_cooldown(&mut self.last_hot_corner_trigger, now, HOT_CORNER_COOLDOWN)
     }
 
     pub fn is_sticky_obscured_under(
@@ -3694,6 +3722,11 @@ impl Niri {
 
         let is_overview_open = self.layout.is_overview_open();
 
+        if self.is_inside_hot_corner(output, pos_within_output) {
+            rv.hot_corner = true;
+            return rv;
+        }
+
         // When rendering above the top layer, we put the regular monitor elements first.
         // Otherwise, we will render all layer-shell pop-ups and the top layer on top.
         if mon.render_above_top_layer() {
@@ -3707,11 +3740,6 @@ impl Niri {
                 .or_else(|| layer_toplevel_under(Layer::Bottom))
                 .or_else(|| layer_toplevel_under(Layer::Background));
         } else {
-            if self.is_inside_hot_corner(output, pos_within_output) {
-                rv.hot_corner = true;
-                return rv;
-            }
-
             under = under
                 .or_else(|| layer_popup_under(Layer::Top))
                 .or_else(|| layer_toplevel_under(Layer::Top));
@@ -7392,4 +7420,78 @@ pub enum TouchscreenGestureType {
     Overview,
     WorkspaceSwitch,
     ViewOffset,
+}
+
+fn hot_corner_rect(corner: Point<f64, Logical>, extra_padding: f64) -> Rectangle<f64, Logical> {
+    let pad = extra_padding.max(0.);
+    let origin = Point::new(corner.x - pad, corner.y - pad);
+    let extent = 1. + 2. * pad;
+    Rectangle::new(origin, Size::new(extent, extent))
+}
+
+fn check_hot_corner_cooldown(
+    last_trigger: &mut Option<Duration>,
+    now: Duration,
+    cooldown: Duration,
+) -> bool {
+    if let Some(last) = *last_trigger {
+        if now.saturating_sub(last) < cooldown {
+            return false;
+        }
+    }
+    *last_trigger = Some(now);
+    true
+}
+
+#[cfg(test)]
+mod hot_corner_tests {
+    use super::*;
+
+    #[test]
+    fn padding_expands_all_four_corners_inward() {
+        let w = 1920.0;
+        let h = 1080.0;
+        let pad = 24.0;
+
+        // Top-left (0, 0) must accept (15, 15) inside the 24px pocket.
+        let tl = hot_corner_rect(Point::new(0., 0.), pad);
+        assert!(tl.contains(Point::new(0., 0.)));
+        assert!(tl.contains(Point::new(15., 15.)));
+        assert!(!tl.contains(Point::new(30., 15.)));
+
+        // Top-right (w - 1, 0) must accept (w - 15, 15).
+        let tr = hot_corner_rect(Point::new(w - 1., 0.), pad);
+        assert!(tr.contains(Point::new(w - 1., 0.)));
+        assert!(tr.contains(Point::new(w - 15., 15.)));
+        assert!(!tr.contains(Point::new(w - 30., 15.)));
+
+        // Bottom-left (0, h - 1) must accept (15, h - 15).
+        let bl = hot_corner_rect(Point::new(0., h - 1.), pad);
+        assert!(bl.contains(Point::new(0., h - 1.)));
+        assert!(bl.contains(Point::new(15., h - 15.)));
+        assert!(!bl.contains(Point::new(15., h - 30.)));
+
+        // Bottom-right (w - 1, h - 1) must accept (w - 15, h - 15).
+        let br = hot_corner_rect(Point::new(w - 1., h - 1.), pad);
+        assert!(br.contains(Point::new(w - 1., h - 1.)));
+        assert!(br.contains(Point::new(w - 15., h - 15.)));
+        assert!(!br.contains(Point::new(w - 30., h - 15.)));
+
+        // Zero padding remains exact 1x1 logical corner.
+        let tl_1px = hot_corner_rect(Point::new(0., 0.), 0.);
+        assert!(tl_1px.contains(Point::new(0.5, 0.5)));
+        assert!(!tl_1px.contains(Point::new(1.5, 0.5)));
+    }
+
+    #[test]
+    fn cooldown_prevents_double_trigger_within_window() {
+        let mut last = None;
+        let cd = Duration::from_millis(500);
+        assert!(check_hot_corner_cooldown(&mut last, Duration::from_millis(1000), cd));
+        // Immediate jitter / proximity bounce must be suppressed.
+        assert!(!check_hot_corner_cooldown(&mut last, Duration::from_millis(1050), cd));
+        assert!(!check_hot_corner_cooldown(&mut last, Duration::from_millis(1499), cd));
+        // Once cooldown elapses, corner can fire again.
+        assert!(check_hot_corner_cooldown(&mut last, Duration::from_millis(1500), cd));
+    }
 }

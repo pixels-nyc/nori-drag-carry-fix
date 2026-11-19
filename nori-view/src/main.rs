@@ -115,6 +115,14 @@ struct Args {
     /// Cursor accent override: palette name or #rrggbb (defaults by node)
     #[arg(long)]
     accent: Option<String>,
+
+    /// Start in view-only oversight mode (blocks input forwarding while locked)
+    #[arg(long)]
+    view_only: bool,
+
+    /// Optional lock-file path; while it exists, input forwarding is blocked (unlocked live when removed)
+    #[arg(long)]
+    lock_file: Option<PathBuf>,
 }
 
 struct DmaBuffer {
@@ -2405,74 +2413,105 @@ fn main() -> Result<()> {
         .unwrap_or(CAPTURE_HALT_DEFAULT);
     let mut in_flight: HashMap<usize, ZwlrScreencopyFrameV1> = HashMap::new();
     let mut next_buffer_idx = 0;
+    let mut needs_full_copy = true;
+    let mut last_view_only = args.view_only || args.lock_file.as_ref().is_some_and(|p| p.exists());
+    let mut last_lock_check = std::time::Instant::now();
 
     // Zero-Copy Streaming Loop
     while !host_state.closed {
         // Dispatch host events (user input, window resizes)
         host_queue.dispatch_pending(&mut host_state)?;
 
-        // DnD bridge: pump the slot socket, then escalate any drag that left
-        // the viewer surface into a host-side drag.
-        host_state.dnd.pump();
-        host_state.dnd_maybe_escape(&host_qh);
-        host_state.sync_cursor();
-
-        // Forward pointer events from host to target
-        if let Some(vp) = &virtual_pointer {
-            for event in host_state.pointer_events.drain(..) {
-                match event {
-                    PointerEvent::MotionAbsolute { time, x, y } => {
-                        let norm_x = (x.max(0.0) / host_state.width as f64).min(1.0) * buffer_width as f64;
-                        let norm_y = (y.max(0.0) / host_state.height as f64).min(1.0) * buffer_height as f64;
-                        vp.motion_absolute(time, norm_x as u32, norm_y as u32, buffer_width, buffer_height);
-                    }
-                    PointerEvent::Button { time, button, state } => {
-                        vp.button(time, button, state);
-                    }
-                    // Axis contract: forward values and source unchanged. The host
-                    // libinput already applied the user's natural-scroll
-                    // preference; the headless slot has no libinput devices, so
-                    // it interprets these raw values as-is. Never negate here.
-                    PointerEvent::Axis {
-                        time,
-                        axis,
-                        value,
-                        source,
-                    } => {
-                        vp.axis_source(source);
-                        vp.axis(time, axis, value);
-                    }
-                    PointerEvent::AxisDiscrete {
-                        axis,
-                        value,
-                        discrete,
-                    } => {
-                        vp.axis_discrete(0, axis, value, discrete);
-                    }
-                    PointerEvent::AxisStop { time, axis } => {
-                        vp.axis_stop(time, axis);
-                    }
-                    PointerEvent::Frame => {
-                        vp.frame();
-                    }
-                }
-            }
-            flush_connection(&target_conn)?;
+        if last_lock_check.elapsed() >= Duration::from_millis(50) {
+            last_lock_check = std::time::Instant::now();
+            last_view_only = if let Some(ref lf) = args.lock_file {
+                lf.exists()
+            } else {
+                args.view_only
+            };
         }
 
-        // Forward keyboard events from host to target
-        if let Some(vk) = &virtual_keyboard {
-            for event in host_state.keyboard_events.drain(..) {
-                match event {
-                    KeyboardEvent::Key { time, key, state } => {
-                        vk.key(time, key, state);
-                    }
-                    KeyboardEvent::Modifiers { depressed, latched, locked, group } => {
-                        vk.modifiers(depressed, latched, locked, group);
-                    }
+        if last_view_only {
+            host_state.pointer_events.clear();
+            host_state.keyboard_events.clear();
+            if let Some(inh) = host_state.inhibitor.take() {
+                inh.destroy();
+                host_state.inhibitor_active = false;
+            }
+        } else {
+            if host_state.inhibitor.is_none() {
+                if let (Some(inhibit_mgr), Some(seat)) =
+                    (&host_state.inhibit_manager, &host_state.seat)
+                {
+                    host_state.inhibitor =
+                        Some(inhibit_mgr.inhibit_shortcuts(&host_surface, seat, &host_qh, ()));
                 }
             }
-            flush_connection(&target_conn)?;
+            // DnD bridge: pump the slot socket, then escalate any drag that left
+            // the viewer surface into a host-side drag.
+            host_state.dnd.pump();
+            host_state.dnd_maybe_escape(&host_qh);
+        }
+        host_state.sync_cursor();
+
+        // Forward pointer events from host to target (unless view-only)
+        if !last_view_only {
+            if let Some(vp) = &virtual_pointer {
+                for event in host_state.pointer_events.drain(..) {
+                    match event {
+                        PointerEvent::MotionAbsolute { time, x, y } => {
+                            let norm_x = (x.max(0.0) / host_state.width as f64).min(1.0) * buffer_width as f64;
+                            let norm_y = (y.max(0.0) / host_state.height as f64).min(1.0) * buffer_height as f64;
+                            vp.motion_absolute(time, norm_x as u32, norm_y as u32, buffer_width, buffer_height);
+                        }
+                        PointerEvent::Button { time, button, state } => {
+                            vp.button(time, button, state);
+                        }
+                        // Axis contract: forward values and source unchanged. The host
+                        // libinput already applied the user's natural-scroll
+                        // preference; the headless slot has no libinput devices, so
+                        // it interprets these raw values as-is. Never negate here.
+                        PointerEvent::Axis {
+                            time,
+                            axis,
+                            value,
+                            source,
+                        } => {
+                            vp.axis_source(source);
+                            vp.axis(time, axis, value);
+                        }
+                        PointerEvent::AxisDiscrete {
+                            axis,
+                            value,
+                            discrete,
+                        } => {
+                            vp.axis_discrete(0, axis, value, discrete);
+                        }
+                        PointerEvent::AxisStop { time, axis } => {
+                            vp.axis_stop(time, axis);
+                        }
+                        PointerEvent::Frame => {
+                            vp.frame();
+                        }
+                    }
+                }
+                flush_connection(&target_conn)?;
+            }
+
+            // Forward keyboard events from host to target
+            if let Some(vk) = &virtual_keyboard {
+                for event in host_state.keyboard_events.drain(..) {
+                    match event {
+                        KeyboardEvent::Key { time, key, state } => {
+                            vk.key(time, key, state);
+                        }
+                        KeyboardEvent::Modifiers { depressed, latched, locked, group } => {
+                            vk.modifiers(depressed, latched, locked, group);
+                        }
+                    }
+                }
+                flush_connection(&target_conn)?;
+            }
         }
 
         // Determine whether to initiate a screencopy frame capture:
@@ -2494,6 +2533,7 @@ fn main() -> Result<()> {
         } else if !past_halt && host_state.capture_halted {
             println!("[nori-view] Focus regained: resuming captures");
             host_state.capture_halted = false;
+            needs_full_copy = true;
         }
         let should_capture = if host_state.is_focused {
             true
@@ -2517,7 +2557,12 @@ fn main() -> Result<()> {
                 next_buffer_idx = (buf_idx + 1) % buffers.len();
                 let target_buf = &buffers[buf_idx].target_buffer;
                 let frame = screencopy_mgr.capture_output(0, &target_output, &target_qh, buf_idx);
-                frame.copy_with_damage(target_buf);
+                if needs_full_copy {
+                    frame.copy(target_buf);
+                    needs_full_copy = false;
+                } else {
+                    frame.copy_with_damage(target_buf);
+                }
                 in_flight.insert(buf_idx, frame);
                 flush_connection(&target_conn)?;
                 if !host_state.is_focused {
@@ -2530,13 +2575,27 @@ fn main() -> Result<()> {
         flush_connection(&host_conn)?;
         flush_connection(&target_conn)?;
 
-        let host_guard = host_conn.prepare_read();
-        let target_guard = target_conn.prepare_read();
+        let host_guard = loop {
+            match host_conn.prepare_read() {
+                Some(g) => break g,
+                None => {
+                    host_queue.dispatch_pending(&mut host_state)?;
+                }
+            }
+        };
+        let target_guard = loop {
+            match target_conn.prepare_read() {
+                Some(g) => break g,
+                None => {
+                    target_queue.dispatch_pending(&mut target_state)?;
+                }
+            }
+        };
 
-        if let (Some(hg), Some(tg)) = (host_guard, target_guard) {
+        {
             let mut poll_fds = [
-                nix::poll::PollFd::new(hg.connection_fd(), nix::poll::PollFlags::POLLIN),
-                nix::poll::PollFd::new(tg.connection_fd(), nix::poll::PollFlags::POLLIN),
+                nix::poll::PollFd::new(host_guard.connection_fd(), nix::poll::PollFlags::POLLIN),
+                nix::poll::PollFd::new(target_guard.connection_fd(), nix::poll::PollFlags::POLLIN),
             ];
             let poll_timeout = if host_state.is_focused { 16u16 } else { 100u16 };
             let _ = nix::poll::poll(&mut poll_fds, nix::poll::PollTimeout::from(poll_timeout));
@@ -2545,10 +2604,10 @@ fn main() -> Result<()> {
             drop(poll_fds);
 
             if host_revents.intersects(nix::poll::PollFlags::POLLIN | nix::poll::PollFlags::POLLHUP | nix::poll::PollFlags::POLLERR) {
-                let _ = hg.read();
+                let _ = host_guard.read();
             }
             if target_revents.intersects(nix::poll::PollFlags::POLLIN | nix::poll::PollFlags::POLLHUP | nix::poll::PollFlags::POLLERR) {
-                let _ = tg.read();
+                let _ = target_guard.read();
             }
         }
 
@@ -2558,6 +2617,9 @@ fn main() -> Result<()> {
         let failures: Vec<usize> = target_state.failed.drain(..).collect();
         for failed_idx in &failures {
             in_flight.remove(failed_idx);
+        }
+        if !failures.is_empty() {
+            needs_full_copy = true;
         }
 
         let completions: Vec<(usize, Vec<DamageRect>)> = target_state.completed.drain(..).collect();

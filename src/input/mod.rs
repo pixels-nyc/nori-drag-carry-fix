@@ -2548,6 +2548,20 @@ impl State {
         }
     }
 
+    fn fire_hot_corner(&mut self, corner: niri_config::HotCornerAction) {
+        let action = corner.action();
+        if matches!(
+            action,
+            Action::ToggleOverview | Action::OpenOverview | Action::CloseOverview
+        ) && self.is_inhibiting_gestures()
+        {
+            return;
+        }
+        if self.niri.should_fire_hot_corner() {
+            self.do_action(action, false);
+        }
+    }
+
     fn on_pointer_motion<I: InputBackend>(&mut self, event: I::PointerMotionEvent) {
         let was_inside_hot_corner = self.niri.pointer_inside_hot_corner;
         // Any of the early returns here mean that the pointer is not inside the hot corner.
@@ -2773,9 +2787,8 @@ impl State {
                     .unwrap_or(true)
             {
                 if let Some((output, pos_within_output)) = self.niri.output_under(new_pos) {
-                    if let Some(corner) = self.niri.hot_corner_at(&output, pos_within_output)
-                    {
-                        self.do_action(corner.action(), false);
+                    if let Some(corner) = self.niri.hot_corner_at(&output, pos_within_output) {
+                        self.fire_hot_corner(corner);
                     }
                 }
             }
@@ -2881,7 +2894,7 @@ impl State {
                         .map(|g| pos - g.loc.to_f64())
                         .unwrap_or(pos);
                     if let Some(corner) = self.niri.hot_corner_at(&output, pos_within) {
-                        self.do_action(corner.action(), false);
+                        self.fire_hot_corner(corner);
                     }
                 }
             }
@@ -3761,11 +3774,12 @@ impl State {
 
         // Stylus hot corners: the 1px mouse corner is nearly impossible to
         // park a pen on, so stylus motion checks the wider `stylus-padding`
-        // zone (default 24px) directly. Entry-edge latched like the mouse
-        // path. Note this deliberately bypasses the `under.hot_corner`
-        // 1px gate above.
-        let was_inside_hot_corner = self.niri.pointer_inside_hot_corner;
-        self.niri.pointer_inside_hot_corner = false;
+        // zone (default 24px) directly. Uses its own latch + exit hysteresis
+        // (+8px) + cooldown so pointer events and boundary jitter never
+        // double-trigger.
+        const STYLUS_EXIT_HYSTERESIS: f64 = 8.0;
+        let was_inside_stylus = self.niri.stylus_inside_hot_corner;
+        self.niri.stylus_inside_hot_corner = false;
         let padding = self
             .niri
             .config
@@ -3774,14 +3788,24 @@ impl State {
             .hot_corners
             .stylus_padding;
         if let Some((output, pos_within_output)) = self.niri.output_under(pos) {
-            if let Some(corner) =
-                self.niri
-                    .hot_corner_at_with_padding(&output, pos_within_output, padding)
-            {
-                if !was_inside_hot_corner {
-                    self.do_action(corner.action(), false);
+            if !was_inside_stylus {
+                if let Some(corner) =
+                    self.niri
+                        .hot_corner_at_with_padding(&output, pos_within_output, padding)
+                {
+                    self.fire_hot_corner(corner);
+                    self.niri.stylus_inside_hot_corner = true;
                 }
-                self.niri.pointer_inside_hot_corner = true;
+            } else if self
+                .niri
+                .hot_corner_at_with_padding(
+                    &output,
+                    pos_within_output,
+                    padding + STYLUS_EXIT_HYSTERESIS,
+                )
+                .is_some()
+            {
+                self.niri.stylus_inside_hot_corner = true;
             }
         }
 
@@ -4077,6 +4101,7 @@ impl State {
 
                     self.niri.pointer_visibility = PointerVisibility::Visible;
                     self.niri.tablet_cursor_location = None;
+                    self.niri.stylus_inside_hot_corner = false;
                     {
                         let cfg = self.niri.config.borrow();
                         if cfg.cursor.stylus_cursor_theme.is_some() || cfg.cursor.stylus_cursor_size.is_some() {
