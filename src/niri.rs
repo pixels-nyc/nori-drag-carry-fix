@@ -1423,14 +1423,11 @@ impl State {
             );
 
             // Tell the windows their new focus state for window rule purposes.
-            if let KeyboardFocus::Layout {
-                surface: Some(surface),
-            } = &self.niri.keyboard_focus
-            {
-                if let Some((mapped, _)) = self.niri.layout.find_window_and_output_mut(surface) {
-                    mapped.set_is_focused(false);
-                }
-            }
+            // Clear all layout windows rather than only the previous KeyboardFocus::Layout
+            // surface, because overview/layer focus transitions can leave another window flagged.
+            self.niri.layout.with_windows_mut(|mapped, _| {
+                mapped.set_is_focused(false);
+            });
             if let KeyboardFocus::Layout {
                 surface: Some(surface),
             } = &focus

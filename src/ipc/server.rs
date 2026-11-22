@@ -704,15 +704,19 @@ impl State {
         // Check for window changes.
         let mut seen = HashSet::new();
         let mut focused_id = None;
+        let mut newly_focused_opened = false;
         layout.with_windows(|mapped, _, ws_id, window_layout| {
             let id = mapped.id().get();
             seen.insert(id);
 
-            if mapped.is_focused() {
+            if mapped.is_focused() && focused_id.is_none() {
                 focused_id = Some(id);
             }
 
             let Some(ipc_win) = state.windows.get(&id) else {
+                if mapped.is_focused() {
+                    newly_focused_opened = true;
+                }
                 let window = make_ipc_window(mapped, ws_id, window_layout);
                 events.push(Event::WindowOpenedOrChanged { window });
                 return;
@@ -734,10 +738,6 @@ impl State {
 
             if ipc_win.layout != window_layout {
                 batch_change_layouts.push((id, window_layout));
-            }
-
-            if mapped.is_focused() && !ipc_win.is_focused {
-                events.push(Event::WindowFocusChanged { id: Some(id) });
             }
 
             let focus_timestamp = mapped.get_focus_timestamp().map(Timestamp::from);
@@ -777,10 +777,10 @@ impl State {
             }
         }
 
-        // Extra check for focus becoming None, since the checks above only work for focus becoming
-        // a different window.
-        if focused_id.is_none() && ipc_focused_id.is_some() {
-            events.push(Event::WindowFocusChanged { id: None });
+        // Emit at most one focus change so multiple stale is_focused flags cannot oscillate.
+        let ipc_focused_id = ipc_focused_id.copied();
+        if focused_id != ipc_focused_id && !newly_focused_opened {
+            events.push(Event::WindowFocusChanged { id: focused_id });
         }
 
         for event in events {
