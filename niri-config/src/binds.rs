@@ -402,6 +402,17 @@ pub enum Action {
     #[knuffel(skip)]
     TestAction,
     ShiftViewOffset(#[knuffel(argument)] FloatOrInt<-65535, 65535>),
+    ZAxisSwitchSocket,
+    ZAxisSwitchNode,
+    ZAxisToggleRule,
+    ZAxisConfirm,
+    ZAxisCancel,
+    #[knuffel(skip)]
+    InvokeIntent {
+        id: String,
+        source_device: Option<String>,
+        args: Option<serde_json::Value>,
+    },
 }
 
 impl From<niri_ipc::Action> for Action {
@@ -720,6 +731,20 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::UnsetWindowUrgent { id } => Self::UnsetWindowUrgent(id),
             niri_ipc::Action::LoadConfigFile { path } => Self::LoadConfigFile(path),
             niri_ipc::Action::ShiftViewOffset { delta } => Self::ShiftViewOffset(FloatOrInt(delta)),
+            niri_ipc::Action::ZAxisSwitchSocket {} => Self::ZAxisSwitchSocket,
+            niri_ipc::Action::ZAxisSwitchNode {} => Self::ZAxisSwitchNode,
+            niri_ipc::Action::ZAxisToggleRule {} => Self::ZAxisToggleRule,
+            niri_ipc::Action::ZAxisConfirm {} => Self::ZAxisConfirm,
+            niri_ipc::Action::ZAxisCancel {} => Self::ZAxisCancel,
+            niri_ipc::Action::InvokeIntent {
+                id,
+                source_device,
+                args,
+            } => Self::InvokeIntent {
+                id,
+                source_device,
+                args,
+            },
         }
     }
 }

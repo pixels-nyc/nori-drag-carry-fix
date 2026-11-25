@@ -1,6 +1,6 @@
 //! Headless backend for tests and persistent multi-tenant session spaces.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
@@ -101,7 +101,15 @@ fn standby_fps() -> u64 {
     std::env::var("NORI_STANDBY_FPS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(5)
+        .unwrap_or(1)
+}
+
+/// Parses a `nori-parked-<slot>` file into a set of parked output names.
+fn parse_parked_outputs(content: &str) -> HashSet<String> {
+    content
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
 }
 
 /// How long a file-trigger read stays cached. The redraw pump
@@ -347,6 +355,8 @@ pub struct Headless {
     /// keeps trigger latency bounded while killing the storm.
     burst_cache: CachedRead,
     away_cache: CachedRead,
+    parked_outputs: HashSet<String>,
+    parked_cache_at: Option<std::time::Instant>,
 }
 
 impl Headless {
@@ -364,6 +374,8 @@ impl Headless {
             background_state: HashMap::new(),
             burst_cache: CachedRead::new(),
             away_cache: CachedRead::new(),
+            parked_outputs: HashSet::new(),
+            parked_cache_at: None,
         }
     }
 
@@ -572,10 +584,7 @@ impl Headless {
         // Dual-State Adaptive Frame Clock:
         // Standby = Default 1 Hz software tick (NORI_STANDBY_FPS) to ensure <0.1% CPU and bounded VRAM
         // Active = Default 60 Hz (NORI_ACTIVE_FPS) when viewer/screencopy (nori-view, waypipe, wayvnc) or agent burst is active
-        let standby_fps: u64 = std::env::var("NORI_STANDBY_FPS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
+        let standby_fps: u64 = standby_fps();
         let mut active_fps: u64 = std::env::var("NORI_ACTIVE_FPS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -700,11 +709,52 @@ impl Headless {
         RenderResult::Submitted
     }
 
+    /// Refreshes `self.parked_outputs` from `path` at most once per `ttl`.
+    fn refresh_parked_outputs_from_path(
+        &mut self,
+        path: &str,
+        now: std::time::Instant,
+        ttl: Duration,
+    ) {
+        let fresh = self
+            .parked_cache_at
+            .is_some_and(|at| now.duration_since(at) < ttl);
+        if fresh {
+            return;
+        }
+        self.parked_outputs = std::fs::read_to_string(path)
+            .map(|text| parse_parked_outputs(&text))
+            .unwrap_or_default();
+        self.parked_cache_at = Some(now);
+    }
+
+    /// Refreshes `self.parked_outputs` from `/run/user/$UID/nori-parked-<slot>`
+    /// using `TRIGGER_CACHE_TTL`.
+    fn refresh_parked_outputs(&mut self) {
+        let Some(slot) = slot_str() else {
+            self.parked_outputs.clear();
+            return;
+        };
+        let path = trigger_path("parked", &slot);
+        self.refresh_parked_outputs_from_path(&path, std::time::Instant::now(), TRIGGER_CACHE_TTL);
+    }
+
+    /// Returns whether `output_name` is parked by AutoFit (forces 0 Hz gate).
+    fn is_output_parked(&self, output_name: &str) -> bool {
+        self.parked_outputs.contains(output_name)
+    }
+
     /// Whether anything needs full-rate frames from a headless output:
     /// capture clients, PipeWire screencasts, or an agent burst hold —
     /// unless a viewer-away hold vetoes (WO-NORI-002: connected but
-    /// backgrounded VNC renders at standby, not full rate).
+    /// backgrounded VNC renders at standby, not full rate), or the output
+    /// is parked by AutoFit (`nori-parked-<slot>`).
     fn output_has_viewer_demand(&mut self, niri: &Niri, output: &Output) -> bool {
+        self.refresh_parked_outputs();
+        if self.is_output_parked(&output.name()) {
+            // Secondary head parked by AutoFit: force 0 Hz background gate.
+            return false;
+        }
         if away_hold_active_inner(&mut self.away_cache, TRIGGER_CACHE_TTL) {
             return false;
         }
@@ -1229,6 +1279,45 @@ mod tests {
             ),
             None
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_parked_outputs_handles_lines_and_whitespace() {
+        let parsed = super::parse_parked_outputs("HDMI-A-2\n  DP-1  HEADLESS-3 \n\n");
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed.contains("HDMI-A-2"));
+        assert!(parsed.contains("DP-1"));
+        assert!(parsed.contains("HEADLESS-3"));
+        assert!(!parsed.contains("eDP-1"));
+        assert!(super::parse_parked_outputs("   \n\t ").is_empty());
+    }
+
+    #[test]
+    fn parked_outputs_cache_respects_ttl_and_clears_on_removal() {
+        let dir = std::env::temp_dir().join(format!("nori-parked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = write_trigger(&dir, "nori-parked-1", "HEADLESS-2\nHEADLESS-3\n");
+
+        let mut headless = super::Headless::new();
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(60);
+
+        headless.refresh_parked_outputs_from_path(&path, t0, ttl);
+        assert!(!headless.is_output_parked("HEADLESS-1"));
+        assert!(headless.is_output_parked("HEADLESS-2"));
+        assert!(headless.is_output_parked("HEADLESS-3"));
+
+        // Remove file inside TTL: cached parked set remains active until TTL expires.
+        std::fs::remove_file(&path).unwrap();
+        headless.refresh_parked_outputs_from_path(&path, t0, ttl);
+        assert!(headless.is_output_parked("HEADLESS-2"));
+
+        // Past TTL: re-read observes removal and unparks all outputs.
+        headless.refresh_parked_outputs_from_path(&path, t0 + ttl, ttl);
+        assert!(!headless.is_output_parked("HEADLESS-2"));
+        assert!(!headless.is_output_parked("HEADLESS-3"));
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

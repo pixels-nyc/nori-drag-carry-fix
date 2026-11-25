@@ -449,6 +449,10 @@ pub struct Niri {
     pub ipc_server: Option<IpcServer>,
     pub ipc_outputs_changed: bool,
 
+    pub nav_table: niri_config::NavTable,
+    pub active_nav_profile: String,
+    pub input_perf: crate::input::perf::InputPerfCollector,
+
     pub satellite: Option<Satellite>,
 
     #[cfg(feature = "xdp-gnome-screencast")]
@@ -1602,6 +1606,20 @@ impl State {
 
         self.niri.config_error_notification.hide();
 
+        // Transactional gestures reload: validate into a candidate NavTable first.
+        // On error, keep last-good NavTable and warn via config_error_notification.
+        match config.gestures.build_nav_table() {
+            Ok(candidate) => {
+                self.niri.nav_table = candidate;
+                self.niri.export_nav_json();
+            }
+            Err(err) => {
+                warn!("invalid gestures config during reload, keeping last-good NavTable: {err}");
+                self.niri.config_error_notification.show();
+                self.niri.queue_redraw_all();
+            }
+        }
+
         // Find & orphan removed named workspaces.
         let mut removed_workspaces: Vec<String> = vec![];
         for ws in &self.niri.config.borrow().workspaces {
@@ -2707,6 +2725,14 @@ impl Niri {
             .unwrap();
 
         drop(config_);
+        let nav_table = config
+            .borrow()
+            .gestures
+            .build_nav_table()
+            .unwrap_or_else(|err| {
+                warn!("invalid initial gestures config, using compiled defaults: {err}");
+                niri_config::NavTable::compiled_defaults()
+            });
         let mut niri = Self {
             config,
             config_file_output_config,
@@ -2863,6 +2889,10 @@ impl Niri {
             ipc_server,
             ipc_outputs_changed: false,
 
+            nav_table,
+            active_nav_profile: String::from("default"),
+            input_perf: crate::input::perf::InputPerfCollector::new(),
+
             satellite: None,
 
             #[cfg(feature = "xdp-gnome-screencast")]
@@ -2875,6 +2905,8 @@ impl Niri {
         niri.reset_pointer_inactivity_timer();
 
         niri.nori_dnd_setup();
+
+        niri.export_nav_json();
 
         niri
     }
@@ -3997,6 +4029,16 @@ impl Niri {
 
         let state = self.output_state.get(output)?;
         state.lock_surface.as_ref().map(|s| s.wl_surface()).cloned()
+    }
+
+    pub fn export_nav_json(&self) {
+        let Some(path) = niri_config::default_nav_json_path() else {
+            return;
+        };
+        let nav_json = self.nav_table.to_nav_json(&self.active_nav_profile);
+        if let Err(err) = niri_config::write_nav_json_atomic(&path, &nav_json) {
+            warn!("failed to write {}: {err:?}", path.display());
+        }
     }
 
     /// Schedules an immediate redraw on all outputs if one is not already scheduled.

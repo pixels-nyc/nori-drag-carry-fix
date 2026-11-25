@@ -53,6 +53,7 @@ use crate::layout::{ActivateWindow, LayoutElement as _};
 use crate::niri::{CastTarget, PointerVisibility, State};
 use crate::ui::mru::{WindowMru, WindowMruUi};
 use crate::ui::screenshot_ui::ScreenshotUi;
+use crate::ui::zaxis_stack::{AttachRule, SlotTarget};
 use crate::utils::spawning::{spawn, spawn_sh};
 use crate::utils::{center, get_monotonic_time, CastSessionId, ResizeEdge};
 
@@ -68,6 +69,9 @@ pub mod spatial_movement_grab;
 pub mod swipe_tracker;
 pub mod touch_overview_grab;
 pub mod slot_passthrough;
+pub mod perf;
+#[cfg(test)]
+mod tests_intent_resolver;
 
 use backend_ext::{NiriInputBackend as InputBackend, NiriInputDevice as _};
 
@@ -462,6 +466,7 @@ impl State {
         let serial = SERIAL_COUNTER.next_serial();
         let time = Event::time(&event);
         let pressed = event.state() == KeyState::Pressed;
+        let perf_start = std::time::Instant::now();
 
         // Stop bind key repeat on any release. This won't work 100% correctly in cases like:
         // 1. Press Mod
@@ -557,6 +562,36 @@ impl State {
                     }
                 }
 
+                // Un-overridable safe-mode chord: Ctrl+Alt+Shift+Backspace.
+                // Intercepted before user binds: resets NavTable to compiled defaults,
+                // clears active grabs, and spawns a fallback terminal.
+                if pressed
+                    && modifiers == (Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT)
+                    && raw == Some(Keysym::BackSpace)
+                {
+                    warn!("safe-mode chord Ctrl+Alt+Shift+Backspace triggered: resetting NavTable to compiled defaults");
+                    this.niri.nav_table = niri_config::NavTable::compiled_defaults();
+                    this.niri.active_nav_profile = String::from("default");
+                    this.niri.export_nav_json();
+
+                    let pointer = this.niri.seat.get_pointer().unwrap();
+                    if pointer.is_grabbed() {
+                        pointer.unset_grab(this, serial, time);
+                    }
+                    if let Some(touch) = this.niri.seat.get_touch() {
+                        touch.cancel(this);
+                    }
+                    this.niri.suppressed_keys.clear();
+                    this.niri.suppressed_keys.insert(key_code);
+
+                    let (token, _) = this.niri.activation_state.create_external_token(None);
+                    spawn_sh(
+                        "alacritty || foot || kitty || weston-terminal".to_string(),
+                        Some(token.clone()),
+                    );
+                    return FilterResult::Intercept(None);
+                }
+
                 if this.niri.exit_confirm_dialog.is_open() && pressed {
                     if raw == Some(Keysym::Return) {
                         info!("quitting after confirming exit dialog");
@@ -639,12 +674,18 @@ impl State {
         };
 
         if !pressed {
+            self.niri
+                .input_perf
+                .record_since(perf::PerfModality::Keyboard, perf_start);
             return;
         }
 
         self.handle_bind(bind.clone());
 
         self.start_key_repeat(bind);
+        self.niri
+            .input_perf
+            .record_since(perf::PerfModality::Keyboard, perf_start);
     }
 
     fn start_key_repeat(&mut self, bind: Bind) {
@@ -2404,11 +2445,30 @@ impl State {
                 self.niri.queue_redraw_all();
             }
             Action::ZAxisConfirm => {
-                let _ = self.niri.zaxis_stack.confirm_lock_in();
+                let (chosen, rollback) = self.niri.zaxis_stack.confirm_lock_in();
+                let mut cmd = std::process::Command::new("atop");
+                cmd.arg("switch").arg("--slot").arg(chosen.slot.to_string());
+                if let Some(node) = &chosen.node {
+                    cmd.arg("--node").arg(node);
+                }
+                if self.niri.zaxis_stack.rule == AttachRule::ForceAllHeads {
+                    cmd.arg("--no-fit");
+                }
+                let _ = cmd
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                for target in &rollback {
+                    spawn_atop_prewarm_rollback(target);
+                }
                 self.niri.queue_redraw_all();
             }
             Action::ZAxisCancel => {
-                let _ = self.niri.zaxis_stack.cancel();
+                let rollback = self.niri.zaxis_stack.cancel();
+                for target in &rollback {
+                    spawn_atop_prewarm_rollback(target);
+                }
                 self.niri.queue_redraw_all();
             }
             Action::CloseOverview => {
@@ -2544,6 +2604,64 @@ impl State {
                 {
                     self.niri.test_action_count += 1;
                 }
+            }
+            Action::InvokeIntent {
+                id,
+                source_device,
+                args,
+            } => {
+                let perf_start = std::time::Instant::now();
+                if id == "profile.set" {
+                    if let Some(profile) = args
+                        .as_ref()
+                        .and_then(|v| v.get("profile"))
+                        .and_then(|v| v.as_str())
+                    {
+                        self.niri.active_nav_profile = profile.to_string();
+                        self.niri.export_nav_json();
+                    }
+                    self.niri
+                        .input_perf
+                        .record_since(perf::PerfModality::IpcIntent, perf_start);
+                    return;
+                }
+
+                let focused_app_id = self
+                    .niri
+                    .keyboard_focus
+                    .surface()
+                    .and_then(|s| {
+                        let root = self.niri.find_root_shell_surface(s);
+                        self.niri
+                            .layout
+                            .find_window_and_output(&root)
+                            .and_then(|(w, _)| {
+                                crate::utils::with_toplevel_role(w.toplevel(), |role| {
+                                    role.app_id.clone()
+                                })
+                            })
+                    });
+
+                let query = niri_config::NavQuery {
+                    modality: None,
+                    device_name: source_device.as_deref(),
+                    vendor_product: source_device.as_deref(),
+                    profile: Some(&self.niri.active_nav_profile),
+                    app_id: focused_app_id.as_deref(),
+                };
+
+                if let Some(resolved) = self.niri.nav_table.resolve_intent_action(
+                    &id,
+                    &query,
+                    args.as_ref(),
+                ) {
+                    self.do_action(resolved, allow_when_locked);
+                } else {
+                    warn!("unhandled InvokeIntent `{id}` (source={source_device:?})");
+                }
+                self.niri
+                    .input_perf
+                    .record_since(perf::PerfModality::IpcIntent, perf_start);
             }
         }
     }
@@ -4138,6 +4256,7 @@ impl State {
     }
 
     fn on_tablet_tool_button<I: InputBackend>(&mut self, event: I::TabletToolButtonEvent) {
+        let perf_start = std::time::Instant::now();
         const BTN_STYLUS3: u32 = 0x149;
         const BTN_STYLUS: u32 = 0x14b;
         const BTN_STYLUS2: u32 = 0x14c;
@@ -4197,6 +4316,9 @@ impl State {
 
             tool.frame(self, time);
         }
+        self.niri
+            .input_perf
+            .record_since(perf::PerfModality::Stylus, perf_start);
     }
 
     fn on_gesture_swipe_begin<I: InputBackend>(&mut self, event: I::GestureSwipeBeginEvent) {
@@ -4375,6 +4497,7 @@ impl State {
     }
 
     fn on_gesture_swipe_end<I: InputBackend>(&mut self, event: I::GestureSwipeEndEvent) {
+        let perf_start = std::time::Instant::now();
         self.niri.gesture_swipe_3f_cumulative = None;
 
         let is_inhibited = self.is_inhibiting_gestures();
@@ -4401,6 +4524,9 @@ impl State {
 
             if handled {
                 // We handled this event.
+                self.niri
+                    .input_perf
+                    .record_since(perf::PerfModality::Touchpad, perf_start);
                 return;
             }
         } else if let Some(swipe) = self.niri.guest_gesture_swipe.take() {
@@ -4411,7 +4537,7 @@ impl State {
                     slot_passthrough::send_slot_action(
                         swipe.slot,
                         swipe.node.as_deref(),
-                        "toggle-overview",
+                        "overview.toggle",
                     );
                 } else if swipe.fingers == 3 {
                     if dx.abs() > dy.abs() && dx.abs() >= threshold {
@@ -4419,13 +4545,13 @@ impl State {
                             slot_passthrough::send_slot_action(
                                 swipe.slot,
                                 swipe.node.as_deref(),
-                                "focus-column-right",
+                                "column.right",
                             );
                         } else {
                             slot_passthrough::send_slot_action(
                                 swipe.slot,
                                 swipe.node.as_deref(),
-                                "focus-column-left",
+                                "column.left",
                             );
                         }
                     } else if dy.abs() > dx.abs() && dy.abs() >= threshold {
@@ -4433,13 +4559,13 @@ impl State {
                             slot_passthrough::send_slot_action(
                                 swipe.slot,
                                 swipe.node.as_deref(),
-                                "focus-workspace-down",
+                                "workspace.next",
                             );
                         } else {
                             slot_passthrough::send_slot_action(
                                 swipe.slot,
                                 swipe.node.as_deref(),
-                                "focus-workspace-up",
+                                "workspace.prev",
                             );
                         }
                     }
@@ -4599,6 +4725,7 @@ impl State {
     }
 
     fn on_touch_down<I: InputBackend>(&mut self, evt: I::TouchDownEvent) {
+        let perf_start = std::time::Instant::now();
         let Some(handle) = self.niri.seat.get_touch() else {
             return;
         };
@@ -4788,6 +4915,9 @@ impl State {
 
         // We're using touch, hide the pointer.
         self.niri.pointer_visibility = PointerVisibility::Disabled;
+        self.niri
+            .input_perf
+            .record_since(perf::PerfModality::Touch, perf_start);
     }
     fn on_touch_up<I: InputBackend>(&mut self, evt: I::TouchUpEvent) {
         let Some(handle) = self.niri.seat.get_touch() else {
@@ -4837,7 +4967,7 @@ impl State {
                             slot_passthrough::send_slot_action(
                                 gtg.slot,
                                 gtg.node.as_deref(),
-                                "toggle-overview",
+                                "overview.toggle",
                             );
                         } else if gtg.fingers == 3 {
                             if avg_dx.abs() > avg_dy.abs() && avg_dx.abs() >= threshold {
@@ -4845,13 +4975,13 @@ impl State {
                                     slot_passthrough::send_slot_action(
                                         gtg.slot,
                                         gtg.node.as_deref(),
-                                        "focus-column-right",
+                                        "column.right",
                                     );
                                 } else {
                                     slot_passthrough::send_slot_action(
                                         gtg.slot,
                                         gtg.node.as_deref(),
-                                        "focus-column-left",
+                                        "column.left",
                                     );
                                 }
                             } else if avg_dy.abs() > avg_dx.abs() && avg_dy.abs() >= threshold {
@@ -4859,13 +4989,13 @@ impl State {
                                     slot_passthrough::send_slot_action(
                                         gtg.slot,
                                         gtg.node.as_deref(),
-                                        "focus-workspace-down",
+                                        "workspace.next",
                                     );
                                 } else {
                                     slot_passthrough::send_slot_action(
                                         gtg.slot,
                                         gtg.node.as_deref(),
-                                        "focus-workspace-up",
+                                        "workspace.prev",
                                     );
                                 }
                             }
@@ -6087,6 +6217,23 @@ fn make_binds_iter<'a>(
 
     // General binds take precedence over the MRU binds.
     general_binds.chain(mru_binds).chain(mru_open_binds)
+}
+
+/// Spawns `atop prewarm --rollback` for a speculatively pre-warmed slot target with detached stdio.
+fn spawn_atop_prewarm_rollback(target: &SlotTarget) {
+    let mut cmd = std::process::Command::new("atop");
+    cmd.arg("prewarm")
+        .arg("--rollback")
+        .arg("--slot")
+        .arg(target.slot.to_string());
+    if let Some(node) = &target.node {
+        cmd.arg("--node").arg(node);
+    }
+    let _ = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 #[cfg(test)]

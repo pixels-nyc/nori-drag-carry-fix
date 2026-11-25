@@ -33,6 +33,14 @@ impl ShmMapping {
             )
         }
         .context("error mapping SHM buffer")?;
+        // Best-effort KSM dedup of our own mapped wl_shm memfd buffer. This
+        // only takes effect when KSM runs on the host
+        // (`/sys/kernel/mm/ksm/run` contains `1`); otherwise it is a
+        // silent no-op. See `crate::render_helpers::ksm` for details.
+        //
+        // SAFETY: `address` is a valid mapping of `len` bytes just returned
+        // by `mmap`.
+        let _ = unsafe { crate::render_helpers::ksm::mark_mergeable(address, len) };
         Ok(Self { address, len })
     }
 

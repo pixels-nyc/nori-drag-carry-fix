@@ -34,6 +34,19 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 
+use wayland_protocols::ext::image_capture_source::v1::client::{
+    ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+    ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+};
+use wayland_protocols::ext::image_copy_capture::v1::client::{
+    ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1},
+    ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
+    ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
+};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
     zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
     zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1},
@@ -43,6 +56,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
     zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
+use wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1;
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport,
     wp_viewporter::WpViewporter,
@@ -123,6 +137,116 @@ struct Args {
     /// Optional lock-file path; while it exists, input forwarding is blocked (unlocked live when removed)
     #[arg(long)]
     lock_file: Option<PathBuf>,
+
+    /// Optional cached RGBA8888 preview frame path to commit on initial configure
+    #[arg(long)]
+    preview_rgba: Option<PathBuf>,
+}
+
+/// Convert a surface-local (logical) dimension to physical pixels using
+/// `wp_fractional_scale_v1`'s 1/120th scale factor, rounded halfway away from zero.
+fn physical_from_logical_120(logical: u32, scale_120: u32) -> u32 {
+    let s = if scale_120 == 0 { 120 } else { scale_120 };
+    ((logical as u64 * s as u64 + 60) / 120).max(1) as u32
+}
+
+/// Convert a physical pixel dimension to surface-local (logical) units using
+/// `wp_fractional_scale_v1`'s 1/120th scale factor, rounded to nearest.
+fn logical_from_physical_120(physical: u32, scale_120: u32) -> u32 {
+    if scale_120 == 0 {
+        return physical.max(1);
+    }
+    ((physical as u64 * 120 + (scale_120 as u64 / 2)) / scale_120 as u64).max(1) as u32
+}
+
+struct PreviewRgba {
+    width: u32,
+    height: u32,
+    /// BGRA8888 (`wl_shm::Format::Argb8888` little-endian) pixels ready for `wl_shm`.
+    argb_pixels: Vec<u8>,
+}
+
+/// Load a cached RGBA8888 preview file (with optional sibling `.json` metadata
+/// providing `width`/`height`, defaulting to 640x400 or `fallback_dims` if
+/// byte length matches) and convert to `wl_shm::Format::Argb8888`.
+fn load_preview_rgba(path: &Path, fallback_dims: (u32, u32)) -> Option<PreviewRgba> {
+    let mut bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+
+    let mut dims: Option<(u32, u32)> = None;
+    let meta_path = path.with_extension("json");
+    if let Ok(raw) = std::fs::read_to_string(&meta_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let w = val.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let h = val.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            if w > 0 && h > 0 {
+                dims = Some((w, h));
+            }
+        }
+    }
+
+    let (width, height) = match dims {
+        Some((w, h))
+            if (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|px| px.checked_mul(4))
+                == Some(bytes.len()) =>
+        {
+            (w, h)
+        }
+        _ if bytes.len() == 640 * 400 * 4 => (640, 400),
+        _ if fallback_dims.0 > 0
+            && fallback_dims.1 > 0
+            && (fallback_dims.0 as usize)
+                .checked_mul(fallback_dims.1 as usize)
+                .and_then(|px| px.checked_mul(4))
+                == Some(bytes.len()) =>
+        {
+            fallback_dims
+        }
+        _ => return None,
+    };
+
+    for px in bytes.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+
+    Some(PreviewRgba {
+        width,
+        height,
+        argb_pixels: bytes,
+    })
+}
+
+fn create_preview_shm_buffer(
+    shm: &WlShm,
+    qh: &QueueHandle<HostState>,
+    preview: &PreviewRgba,
+) -> Option<(WlBuffer, WlShmPool)> {
+    let run = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let path = format!("{run}/nori-preview-{}.bin", std::process::id());
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .ok()?;
+    file.write_all(&preview.argb_pixels).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let pool = shm.create_pool(file.as_fd(), preview.argb_pixels.len() as i32, qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        preview.width as i32,
+        preview.height as i32,
+        (preview.width * 4) as i32,
+        wl_shm::Format::Argb8888,
+        qh,
+        usize::MAX,
+    );
+    Some((buffer, pool))
 }
 
 struct DmaBuffer {
@@ -146,6 +270,12 @@ struct HostState {
     inhibitor: Option<ZwpKeyboardShortcutsInhibitorV1>,
     viewporter: Option<WpViewporter>,
     viewport: Option<WpViewport>,
+    fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
+    fractional_scale: Option<WpFractionalScaleV1>,
+    preferred_scale_120: u32,
+    fractional_scale_received: bool,
+    linux_drm_syncobj: Option<WpLinuxDrmSyncobjManagerV1>,
+    preview_buffer: Option<(WlBuffer, WlShmPool, u32, u32)>,
 
     surface: Option<WlSurface>,
     xdg_surface: Option<XdgSurface>,
@@ -197,6 +327,12 @@ impl HostState {
             return (self.width, self.height);
         }
         if self.output_width > 0 && self.output_height > 0 {
+            if self.fractional_scale_received {
+                return (
+                    logical_from_physical_120(self.output_width, self.preferred_scale_120),
+                    logical_from_physical_120(self.output_height, self.preferred_scale_120),
+                );
+            }
             let s = self.output_scale.max(1) as u32;
             return (self.output_width / s, self.output_height / s);
         }
@@ -957,6 +1093,12 @@ impl Dispatch<WlRegistry, ()> for HostState {
                 "wp_viewporter" => {
                     state.viewporter = Some(registry.bind(name, 1, qh, ()));
                 }
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_scale_manager = Some(registry.bind(name, 1, qh, ()));
+                }
+                "wp_linux_drm_syncobj_manager_v1" => {
+                    state.linux_drm_syncobj = Some(registry.bind(name, 1, qh, ()));
+                }
                 "wl_output" => {
                     let _out: WlOutput = registry.bind(name, version.min(4), qh, ());
                 }
@@ -1010,9 +1152,46 @@ impl Dispatch<XdgSurface, ()> for HostState {
             if let Some(vp) = &state.viewport {
                 vp.set_destination(state.width as i32, state.height as i32);
             }
+            if !state.configured {
+                if let (Some((buf, _, w, h)), Some(host_surf)) =
+                    (&state.preview_buffer, &state.surface)
+                {
+                    host_surf.attach(Some(buf), 0, 0);
+                    host_surf.damage_buffer(0, 0, *w as i32, *h as i32);
+                    host_surf.commit();
+                    println!("[nori-view] Committed initial preview frame ({w}x{h}) on configure");
+                }
+            }
             state.configured = true;
         }
     }
+}
+
+impl Dispatch<WpFractionalScaleManagerV1, ()> for HostState {
+    fn event(_: &mut Self, _: &WpFractionalScaleManagerV1, _: wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WpFractionalScaleV1, ()> for HostState {
+    fn event(state: &mut Self, _: &WpFractionalScaleV1, event: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            let scale = scale.max(1);
+            state.preferred_scale_120 = scale;
+            state.fractional_scale_received = true;
+            let phys_w = physical_from_logical_120(state.width, scale);
+            let phys_h = physical_from_logical_120(state.height, scale);
+            println!(
+                "[nori-view] Host fractional scale: {scale}/120 ({:.2}x) -> physical {phys_w}x{phys_h}",
+                scale as f64 / 120.0
+            );
+            if state.toplevel_fullscreen {
+                state.refresh_fullscreen_destination();
+            }
+        }
+    }
+}
+
+impl Dispatch<WpLinuxDrmSyncobjManagerV1, ()> for HostState {
+    fn event(_: &mut Self, _: &WpLinuxDrmSyncobjManagerV1, _: wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<XdgToplevel, ()> for HostState {
@@ -1683,7 +1862,12 @@ struct TargetState {
     output_name: String,
     selected: Option<usize>,
     screencopy_manager: Option<ZwlrScreencopyManagerV1>,
+    ext_capture_mgr: Option<ExtImageCopyCaptureManagerV1>,
+    ext_source_mgr: Option<ExtOutputImageCaptureSourceManagerV1>,
+    ext_session_done: bool,
+    ext_session_stopped: bool,
     linux_dmabuf: Option<ZwpLinuxDmabufV1>,
+    linux_drm_syncobj: Option<WpLinuxDrmSyncobjManagerV1>,
     dmabuf_feedback: FeedbackCollector,
     dmabuf_feedback_obj: Option<ZwpLinuxDmabufFeedbackV1>,
     virtual_pointer_mgr: Option<ZwlrVirtualPointerManagerV1>,
@@ -1729,8 +1913,17 @@ impl Dispatch<WlRegistry, ()> for TargetState {
                 "zwlr_screencopy_manager_v1" => {
                     state.screencopy_manager = Some(registry.bind(name, version.min(3), qh, ()));
                 }
+                "ext_image_copy_capture_manager_v1" => {
+                    state.ext_capture_mgr = Some(registry.bind(name, 1, qh, ()));
+                }
+                "ext_output_image_capture_source_manager_v1" => {
+                    state.ext_source_mgr = Some(registry.bind(name, 1, qh, ()));
+                }
                 "zwp_linux_dmabuf_v1" => {
                     state.linux_dmabuf = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "wp_linux_drm_syncobj_manager_v1" => {
+                    state.linux_drm_syncobj = Some(registry.bind(name, 1, qh, ()));
                 }
                 "zwlr_virtual_pointer_manager_v1" => {
                     let mgr: ZwlrVirtualPointerManagerV1 = registry.bind(name, version.min(2), qh, ());
@@ -1801,6 +1994,66 @@ impl Dispatch<ZwlrScreencopyFrameV1, usize> for TargetState {
             _ => {}
         }
     }
+}
+
+impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for TargetState {
+    fn event(_: &mut Self, _: &ExtImageCopyCaptureManagerV1, _: ext_image_copy_capture_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for TargetState {
+    fn event(_: &mut Self, _: &ExtOutputImageCaptureSourceManagerV1, _: wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<ExtImageCaptureSourceV1, ()> for TargetState {
+    fn event(_: &mut Self, _: &ExtImageCaptureSourceV1, _: wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for TargetState {
+    fn event(state: &mut Self, _: &ExtImageCopyCaptureSessionV1, event: ext_image_copy_capture_session_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            ext_image_copy_capture_session_v1::Event::Done => {
+                state.ext_session_done = true;
+            }
+            ext_image_copy_capture_session_v1::Event::Stopped => {
+                state.ext_session_stopped = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureFrameV1, usize> for TargetState {
+    fn event(state: &mut Self, frame: &ExtImageCopyCaptureFrameV1, event: ext_image_copy_capture_frame_v1::Event, buffer_idx: &usize, _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            ext_image_copy_capture_frame_v1::Event::Damage { x, y, width, height } => {
+                state
+                    .frame_damage
+                    .entry(*buffer_idx)
+                    .or_default()
+                    .push(DamageRect {
+                        x,
+                        y,
+                        w: width,
+                        h: height,
+                    });
+            }
+            ext_image_copy_capture_frame_v1::Event::Ready => {
+                let damage = state.frame_damage.remove(buffer_idx).unwrap_or_default();
+                state.completed.push((*buffer_idx, damage));
+                frame.destroy();
+            }
+            ext_image_copy_capture_frame_v1::Event::Failed { .. } => {
+                state.frame_damage.remove(buffer_idx);
+                state.failed.push(*buffer_idx);
+                frame.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WpLinuxDrmSyncobjManagerV1, ()> for TargetState {
+    fn event(_: &mut Self, _: &WpLinuxDrmSyncobjManagerV1, _: wayland_protocols::wp::linux_drm_syncobj::v1::client::wp_linux_drm_syncobj_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ZwpLinuxDmabufV1, ()> for TargetState {
@@ -2072,7 +2325,12 @@ fn main() -> Result<()> {
         output_name: args.output.clone(),
         selected: None,
         screencopy_manager: None,
+        ext_capture_mgr: None,
+        ext_source_mgr: None,
+        ext_session_done: false,
+        ext_session_stopped: false,
         linux_dmabuf: None,
+        linux_drm_syncobj: None,
         dmabuf_feedback: FeedbackCollector::default(),
         dmabuf_feedback_obj: None,
         virtual_pointer_mgr: None,
@@ -2138,6 +2396,12 @@ fn main() -> Result<()> {
         inhibitor: None,
         viewporter: None,
         viewport: None,
+        fractional_scale_manager: None,
+        fractional_scale: None,
+        preferred_scale_120: 120,
+        fractional_scale_received: false,
+        linux_drm_syncobj: None,
+        preview_buffer: None,
         surface: None,
         xdg_surface: None,
         toplevel: None,
@@ -2182,15 +2446,36 @@ fn main() -> Result<()> {
     }
     host_queue.roundtrip(&mut host_state)?;
 
+    println!(
+        "[nori-view] Explicit sync (wp_linux_drm_syncobj_manager_v1): host={}, target={}",
+        host_state.linux_drm_syncobj.is_some(),
+        target_state.linux_drm_syncobj.is_some()
+    );
+
     // Setup Host Surface & Toplevel
     let compositor = host_state.compositor.as_ref().context("host lacks wl_compositor")?;
     let xdg_wm_base = host_state.xdg_wm_base.as_ref().context("host lacks xdg_wm_base")?;
     let host_surface = compositor.create_surface(&host_qh, ());
 
+    if let Some(fs_mgr) = &host_state.fractional_scale_manager {
+        host_state.fractional_scale = Some(fs_mgr.get_fractional_scale(&host_surface, &host_qh, ()));
+    }
+
     if let Some(viewporter) = &host_state.viewporter {
         let vp = viewporter.get_viewport(&host_surface, &host_qh, ());
         vp.set_destination(host_state.width as i32, host_state.height as i32);
         host_state.viewport = Some(vp);
+    }
+
+    if let Some(ref preview_path) = args.preview_rgba {
+        if let (Some(shm), Some(preview)) = (
+            host_state.dnd.shm.as_ref(),
+            load_preview_rgba(preview_path, (target_state.width, target_state.height)),
+        ) {
+            if let Some((buf, pool)) = create_preview_shm_buffer(shm, &host_qh, &preview) {
+                host_state.preview_buffer = Some((buf, pool, preview.width, preview.height));
+            }
+        }
     }
 
     let xdg_surface = xdg_wm_base.get_xdg_surface(&host_surface, &host_qh, ());
@@ -2393,9 +2678,58 @@ fn main() -> Result<()> {
         buffers.len()
     );
 
-    let screencopy_mgr = target_state.screencopy_manager.clone().context("target lacks zwlr_screencopy_manager_v1")?;
+    enum CaptureBackend {
+        ExtImageCopy {
+            _source: ExtImageCaptureSourceV1,
+            session: ExtImageCopyCaptureSessionV1,
+        },
+        WlrScreencopy {
+            mgr: ZwlrScreencopyManagerV1,
+        },
+    }
+
+    #[allow(dead_code)]
+    enum InFlightFrame {
+        ExtImageCopy(ExtImageCopyCaptureFrameV1),
+        WlrScreencopy(ZwlrScreencopyFrameV1),
+    }
+
     let selected_idx = target_state.selected.context("no target output selected")?;
     let target_output = target_state.outputs[selected_idx].output.clone();
+
+    let capture_backend = if let (Some(cap_mgr), Some(src_mgr)) =
+        (target_state.ext_capture_mgr.clone(), target_state.ext_source_mgr.clone())
+    {
+        let source = src_mgr.create_source(&target_output, &target_qh, ());
+        let session = cap_mgr.create_session(
+            &source,
+            ext_image_copy_capture_manager_v1::Options::empty(),
+            &target_qh,
+            (),
+        );
+        target_queue.roundtrip(&mut target_state)?;
+        if !target_state.ext_session_stopped {
+            println!("[nori-view] Capture backend: ext_image_copy_capture_v1 (persistent session)");
+            CaptureBackend::ExtImageCopy { _source: source, session }
+        } else {
+            session.destroy();
+            source.destroy();
+            let mgr = target_state
+                .screencopy_manager
+                .clone()
+                .context("target lacks zwlr_screencopy_manager_v1 after ext session stopped")?;
+            println!("[nori-view] Capture backend: zwlr_screencopy_manager_v1 (ext session stopped fallback)");
+            CaptureBackend::WlrScreencopy { mgr }
+        }
+    } else {
+        let mgr = target_state
+            .screencopy_manager
+            .clone()
+            .context("target lacks ext_image_copy_capture_manager_v1 and zwlr_screencopy_manager_v1")?;
+        println!("[nori-view] Capture backend: zwlr_screencopy_manager_v1 (fallback)");
+        CaptureBackend::WlrScreencopy { mgr }
+    };
+
     let virtual_pointer = target_state.virtual_pointer.clone();
     let virtual_keyboard = target_state.virtual_keyboard.clone();
 
@@ -2411,7 +2745,7 @@ fn main() -> Result<()> {
         .and_then(|s| s.parse::<u64>().ok())
         .map(|s| Duration::from_secs(s.clamp(5, 600)))
         .unwrap_or(CAPTURE_HALT_DEFAULT);
-    let mut in_flight: HashMap<usize, ZwlrScreencopyFrameV1> = HashMap::new();
+    let mut in_flight: HashMap<usize, InFlightFrame> = HashMap::new();
     let mut next_buffer_idx = 0;
     let mut needs_full_copy = true;
     let mut last_view_only = args.view_only || args.lock_file.as_ref().is_some_and(|p| p.exists());
@@ -2556,13 +2890,29 @@ fn main() -> Result<()> {
             if let Some(buf_idx) = free_idx {
                 next_buffer_idx = (buf_idx + 1) % buffers.len();
                 let target_buf = &buffers[buf_idx].target_buffer;
-                let frame = screencopy_mgr.capture_output(0, &target_output, &target_qh, buf_idx);
-                if needs_full_copy {
-                    frame.copy(target_buf);
-                    needs_full_copy = false;
-                } else {
-                    frame.copy_with_damage(target_buf);
-                }
+                let frame = match &capture_backend {
+                    CaptureBackend::ExtImageCopy { session, .. } => {
+                        let f = session.create_frame(&target_qh, buf_idx);
+                        f.attach_buffer(target_buf);
+                        if !needs_full_copy {
+                            f.damage_buffer(0, 0, buffer_width as i32, buffer_height as i32);
+                        } else {
+                            needs_full_copy = false;
+                        }
+                        f.capture();
+                        InFlightFrame::ExtImageCopy(f)
+                    }
+                    CaptureBackend::WlrScreencopy { mgr } => {
+                        let f = mgr.capture_output(0, &target_output, &target_qh, buf_idx);
+                        if needs_full_copy {
+                            f.copy(target_buf);
+                            needs_full_copy = false;
+                        } else {
+                            f.copy_with_damage(target_buf);
+                        }
+                        InFlightFrame::WlrScreencopy(f)
+                    }
+                };
                 in_flight.insert(buf_idx, frame);
                 flush_connection(&target_conn)?;
                 if !host_state.is_focused {
@@ -2641,6 +2991,10 @@ fn main() -> Result<()> {
             }
             host_surface.frame(&host_qh, ());
             host_surface.commit();
+            if let Some((preview_buf, preview_pool, _, _)) = host_state.preview_buffer.take() {
+                preview_buf.destroy();
+                preview_pool.destroy();
+            }
             host_state.buffer_busy[*buf_idx] = true;
             host_state.frame_done = false;
             flush_connection(&host_conn)?;
@@ -2836,6 +3190,12 @@ mod tests {
             inhibitor: None,
             viewporter: None,
             viewport: None,
+            fractional_scale_manager: None,
+            fractional_scale: None,
+            preferred_scale_120: 120,
+            fractional_scale_received: false,
+            linux_drm_syncobj: None,
+            preview_buffer: None,
             surface: None,
             xdg_surface: None,
             toplevel: None,
@@ -3119,5 +3479,62 @@ mod tests {
         assert!(snapshot.tranches[0].scanout);
         // Out-of-range index 9 is dropped.
         assert_eq!(snapshot.tranches[0].formats, vec![(0x34325258, 8), (0x34325258, 0)]);
+    }
+
+    #[test]
+    fn fractional_scale_math_rounds_accurately() {
+        // 1.5x (180/120) on 1280x800 logical -> 1920x1200 physical
+        assert_eq!(physical_from_logical_120(1280, 180), 1920);
+        assert_eq!(physical_from_logical_120(800, 180), 1200);
+        // 1.25x (150/120) on 100x50 logical -> 125x63 physical (62.5 rounds halfway away from zero -> 63)
+        assert_eq!(physical_from_logical_120(100, 150), 125);
+        assert_eq!(physical_from_logical_120(50, 150), 63);
+        // Zero scale falls back to 1.0x
+        assert_eq!(physical_from_logical_120(1920, 0), 1920);
+
+        // Inverse: 1920x1200 physical at 1.5x (180/120) -> 1280x800 logical
+        assert_eq!(logical_from_physical_120(1920, 180), 1280);
+        assert_eq!(logical_from_physical_120(1200, 180), 800);
+        // 2.0x (240/120) -> 960x600
+        assert_eq!(logical_from_physical_120(1920, 240), 960);
+        assert_eq!(logical_from_physical_120(1920, 0), 1920);
+    }
+
+    #[test]
+    fn load_preview_rgba_reads_metadata_and_swaps_to_argb() {
+        let dir = std::env::temp_dir().join(format!("nori-view-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rgba_path = dir.join("slot-1.rgba");
+        let json_path = dir.join("slot-1.json");
+
+        // 2x2 RGBA pixels: [R, G, B, A] -> [B, G, R, A]
+        let raw = vec![
+            10, 20, 30, 255,
+            40, 50, 60, 200,
+            70, 80, 90, 150,
+            100, 110, 120, 100,
+        ];
+        std::fs::write(&rgba_path, &raw).unwrap();
+        std::fs::write(&json_path, r#"{"width": 2, "height": 2}"#).unwrap();
+
+        let loaded = load_preview_rgba(&rgba_path, (0, 0)).expect("preview should load");
+        assert_eq!(loaded.width, 2);
+        assert_eq!(loaded.height, 2);
+        assert_eq!(
+            loaded.argb_pixels,
+            vec![
+                30, 20, 10, 255,
+                60, 50, 40, 200,
+                90, 80, 70, 150,
+                120, 110, 100, 100,
+            ]
+        );
+
+        // Missing or mismatched file returns None cleanly.
+        assert!(load_preview_rgba(&dir.join("missing.rgba"), (640, 400)).is_none());
+        std::fs::write(&json_path, r#"{"width": 10, "height": 10}"#).unwrap();
+        assert!(load_preview_rgba(&rgba_path, (0, 0)).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

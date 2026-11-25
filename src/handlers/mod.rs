@@ -105,6 +105,8 @@ impl SeatHandler for State {
         // PointerFocus properly.
         if self.niri.screenshot_ui.is_open() {
             image = CursorImageStatus::Named(CursorIcon::Crosshair);
+        } else if self.niri.tablet_cursor_location.is_some() {
+            image = CursorImageStatus::Named(self.stylus_cursor_icon());
         }
         self.niri.cursor_manager.set_cursor_image(image);
         // FIXME: more granular
@@ -142,8 +144,12 @@ impl SeatHandler for State {
 impl TabletSeatHandler for State {
     type ToolFocus = WlSurface;
 
-    fn tablet_tool_image(&mut self, _tool: &TabletToolDescriptor, image: CursorImageStatus) {
-        // FIXME: tablet tools should have their own cursors.
+    fn tablet_tool_image(&mut self, _tool: &TabletToolDescriptor, mut image: CursorImageStatus) {
+        if self.niri.screenshot_ui.is_open() {
+            image = CursorImageStatus::Named(CursorIcon::Crosshair);
+        } else if self.niri.tablet_cursor_location.is_some() {
+            image = CursorImageStatus::Named(self.stylus_cursor_icon());
+        }
         self.niri.cursor_manager.set_cursor_image(image);
         // FIXME: granular.
         self.niri.queue_redraw_all();

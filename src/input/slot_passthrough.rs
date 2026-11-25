@@ -1,19 +1,15 @@
 //! Z-Axis Slot Gesture Passthrough & Inhibit Control
 //!
-//! Routes host-captured gestures to nori slots as discrete IPC actions when a
+//! Routes host-captured gestures to nori slots as discrete named intents when a
 //! slot viewer is focused. There is no raw gesture event stream to slots (no
 //! virtual-gesture protocol exists); this action matrix IS the head1 gesture
 //! protocol until a libei-based input connection replaces it.
 //!
 //! Matrix (fired once at gesture end; host gestures animate live, slots jump):
-//! - 3-finger / 3-touch horizontal swipe -> focus-column-{left,right}
-//! - 3-finger / 3-touch vertical swipe   -> focus-workspace-{up,down}
-//! - 4-finger / 4+-touch swipe           -> toggle-overview
+//! - 3-finger / 3-touch horizontal swipe -> `column.left` / `column.right`
+//! - 3-finger / 3-touch vertical swipe   -> `workspace.prev` / `workspace.next`
+//! - 4-finger / 4+-touch swipe           -> `overview.toggle`
 //! Thresholds: 25.0 (trackpad gesture units) / 30.0 (touch average pixels).
-//!
-//! Known gaps (see also: libei future): pinch in/out, press-and-hold, live
-//! gesture tracking in slots, wlvncc fallback viewer tag parsing, and
-//! per-gesture remote transport beyond one SSH call per action.
 
 use std::collections::HashMap;
 use smithay::backend::input::TouchSlot;
@@ -77,35 +73,45 @@ pub fn parse_slot_info(app_id: Option<&str>, title: &str) -> Option<TargetSlotIn
     None
 }
 
-/// Dispatches an action asynchronously to the target nori slot compositor.
-pub fn send_slot_action(slot: u32, node: Option<&str>, action: &str) {
-    let action = action.to_string();
+/// Normalizes legacy slot action strings or canonical intent IDs to canonical intent IDs.
+pub fn normalize_slot_intent(action_or_intent: &str) -> Option<&'static str> {
+    match action_or_intent {
+        "column.right" | "focus-column-right" => Some("column.right"),
+        "column.left" | "focus-column-left" => Some("column.left"),
+        "workspace.next" | "focus-workspace-down" => Some("workspace.next"),
+        "workspace.prev" | "focus-workspace-up" => Some("workspace.prev"),
+        "overview.toggle" | "toggle-overview" => Some("overview.toggle"),
+        _ => None,
+    }
+}
+
+/// Dispatches a named intent asynchronously to the target nori slot compositor.
+pub fn send_slot_action(slot: u32, node: Option<&str>, action_or_intent: &str) {
+    let Some(intent_id) = normalize_slot_intent(action_or_intent) else {
+        return;
+    };
+    let intent_id = intent_id.to_string();
     let node = node.map(|s| s.to_string());
 
     std::thread::spawn(move || {
         if let Some(node) = node {
-            // Remote node: send action over SSH
+            // Remote node: dispatch InvokeIntent over SSH
             let cmd = format!(
-                "NIRI_SOCKET=$(ls -t /run/user/1000/niri.wayland-nori-{slot}.*.sock 2>/dev/null | head -1) niri msg action {action}"
+                "NIRI_SOCKET=$(ls -t /run/user/1000/niri.wayland-nori-{slot}.*.sock 2>/dev/null | head -1) niri msg action invoke-intent --source-device slot-passthrough {intent_id}"
             );
             let _ = std::process::Command::new("ssh")
                 .args(["-o", "ConnectTimeout=2", &node, &cmd])
                 .output();
         } else {
-            // Local node: connect directly to slot IPC socket
+            // Local node: connect directly to slot IPC socket and emit Action::InvokeIntent
             if let Some(sock) = find_slot_socket(slot) {
                 if let Ok(mut client) = niri_ipc::socket::Socket::connect_to(sock) {
-                    let req = match action.as_str() {
-                        "focus-column-right" => Some(niri_ipc::Request::Action(niri_ipc::Action::FocusColumnRight {})),
-                        "focus-column-left" => Some(niri_ipc::Request::Action(niri_ipc::Action::FocusColumnLeft {})),
-                        "focus-workspace-down" => Some(niri_ipc::Request::Action(niri_ipc::Action::FocusWorkspaceDown {})),
-                        "focus-workspace-up" => Some(niri_ipc::Request::Action(niri_ipc::Action::FocusWorkspaceUp {})),
-                        "toggle-overview" => Some(niri_ipc::Request::Action(niri_ipc::Action::ToggleOverview {})),
-                        _ => None,
-                    };
-                    if let Some(req) = req {
-                        let _ = client.send(req);
-                    }
+                    let req = niri_ipc::Request::Action(niri_ipc::Action::InvokeIntent {
+                        id: intent_id,
+                        source_device: Some("slot-passthrough".to_string()),
+                        args: None,
+                    });
+                    let _ = client.send(req);
                 }
             }
         }
@@ -144,7 +150,7 @@ fn find_slot_socket(slot: u32) -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_slot_info;
+    use super::{normalize_slot_intent, parse_slot_info};
 
     #[test]
     fn parses_local_viewer_app_id() {
@@ -171,5 +177,13 @@ mod tests {
     fn rejects_non_viewer_windows() {
         assert!(parse_slot_info(Some("Alacritty"), "super@tp:~").is_none());
         assert!(parse_slot_info(None, "Workspace Overview").is_none());
+    }
+
+    #[test]
+    fn normalizes_slot_intents() {
+        assert_eq!(normalize_slot_intent("column.right"), Some("column.right"));
+        assert_eq!(normalize_slot_intent("focus-column-left"), Some("column.left"));
+        assert_eq!(normalize_slot_intent("toggle-overview"), Some("overview.toggle"));
+        assert_eq!(normalize_slot_intent("unknown"), None);
     }
 }

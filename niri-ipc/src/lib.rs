@@ -119,6 +119,8 @@ pub enum Request {
     OverviewState,
     /// Request information about screencasts.
     Casts,
+    /// Request input pipeline latency percentiles per modality.
+    InputPerfStats,
 }
 
 /// Reply from niri to client.
@@ -165,6 +167,34 @@ pub enum Response {
     OverviewState(Overview),
     /// Information about screencasts.
     Casts(Vec<Cast>),
+    /// Input pipeline latency percentiles per modality.
+    InputPerfStats(InputPerfStats),
+}
+
+/// Latency percentiles (in microseconds) for a single input modality.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct ModalityPerfStats {
+    /// Total samples recorded in the current ringbuffer window.
+    pub samples: u64,
+    /// 50th percentile latency in microseconds.
+    pub p50_us: u64,
+    /// 95th percentile latency in microseconds.
+    pub p95_us: u64,
+    /// 99th percentile latency in microseconds.
+    pub p99_us: u64,
+    /// Maximum latency observed in the current window in microseconds.
+    pub max_us: u64,
+}
+
+/// Input pipeline latency statistics across all modalities.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct InputPerfStats {
+    /// Per-modality latency stats (`touch`, `touchpad`, `stylus`, `keyboard`, `ipc_intent`).
+    pub modalities: HashMap<String, ModalityPerfStats>,
+    /// Ringbuffer capacity per modality.
+    pub window_size: usize,
 }
 
 /// Overview information.
@@ -972,6 +1002,32 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(allow_hyphen_values = true))]
         delta: f64,
     },
+    /// Open or step the 2D Z-Axis stack vertically across sockets on the active node.
+    ZAxisSwitchSocket {},
+    /// Open or step the 2D Z-Axis stack horizontally across fleet physical nodes.
+    ZAxisSwitchNode {},
+    /// Toggle 1:1 host match vs Force All Heads while Z-Axis stack is open.
+    ZAxisToggleRule {},
+    /// Confirm and lock in the currently focused Z-Axis stack target.
+    ZAxisConfirm {},
+    /// Cancel Z-Axis stack and roll back any speculative pre-warm.
+    ZAxisCancel {},
+    /// Invoke a named navigation/input intent.
+    InvokeIntent {
+        /// Canonical intent ID (e.g. "overview.toggle", "column.right").
+        id: String,
+        /// Optional source device identifier (e.g. "usb:0fd9:006d", "touch").
+        #[cfg_attr(feature = "clap", arg(long))]
+        source_device: Option<String>,
+        /// Optional JSON arguments for the intent.
+        #[cfg_attr(feature = "clap", arg(long, value_parser = parse_json_value))]
+        args: Option<serde_json::Value>,
+    },
+}
+
+#[cfg(feature = "clap")]
+fn parse_json_value(s: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_str(s).map_err(|e| e.to_string())
 }
 
 /// Change in window or column size.

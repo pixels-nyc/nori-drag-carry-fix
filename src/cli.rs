@@ -115,6 +115,8 @@ pub enum Msg {
     OverviewState,
     /// List screencasts.
     Casts,
+    /// Print input pipeline latency percentiles per modality.
+    InputPerfStats,
     /// Send a raw JSON request to the compositor, reading from stdin.
     RawRequest,
 }

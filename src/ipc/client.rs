@@ -49,6 +49,7 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
         Msg::RequestError => Request::ReturnError,
         Msg::OverviewState => Request::OverviewState,
         Msg::Casts => Request::Casts,
+        Msg::InputPerfStats => Request::InputPerfStats,
         Msg::RawRequest => {
             let mut buf = Vec::new();
             let mut stdin = std::io::stdin().lock();
@@ -567,6 +568,27 @@ pub fn handle_msg(mut msg: Msg, json: bool, print_request: bool) -> anyhow::Resu
             for cast in casts {
                 print_cast(&cast);
                 println!();
+            }
+        }
+        Msg::InputPerfStats => {
+            let Response::InputPerfStats(stats) = response else {
+                bail!("unexpected response: expected InputPerfStats, got {response:?}");
+            };
+
+            if json {
+                let out = serde_json::to_string(&stats).context("error formatting response")?;
+                println!("{out}");
+                return Ok(());
+            }
+
+            println!("Input latency (window_size={}):", stats.window_size);
+            let mut entries: Vec<_> = stats.modalities.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (modality, m) in entries {
+                println!(
+                    "  {modality:10} samples={:<6} p50={}us p95={}us p99={}us max={}us",
+                    m.samples, m.p50_us, m.p95_us, m.p99_us, m.max_us
+                );
             }
         }
         Msg::RawRequest => {

@@ -35,6 +35,7 @@ pub mod debug;
 pub mod error;
 pub mod gestures;
 pub mod input;
+pub mod intents;
 pub mod layer_rule;
 pub mod layout;
 pub mod misc;
@@ -49,8 +50,15 @@ pub use crate::appearance::*;
 pub use crate::binds::*;
 pub use crate::debug::Debug;
 pub use crate::error::{ConfigIncludeError, ConfigParseResult};
-pub use crate::gestures::{Gestures, HotCornerAction, HotCorners, HotCornersPart};
+pub use crate::gestures::{
+    AppGestures, DeviceGestures, GestureBind, Gestures, HotCornerAction, HotCorners,
+    HotCornersPart, ModalityGestures, ProfileGestures,
+};
 pub use crate::input::{Input, ModKey, ScrollMethod, TrackLayout, WarpMouseToFocusMode, Xkb};
+pub use crate::intents::{
+    canonical_intents, default_nav_json_path, is_canonical_intent, write_nav_json_atomic, Modality,
+    NavBinding, NavJson, NavQuery, NavRule, NavScope, NavSettings, NavTable, ScopeLayer,
+};
 pub use crate::layer_rule::LayerRule;
 pub use crate::layout::*;
 pub use crate::misc::*;
