@@ -635,10 +635,16 @@ enum DndSockEvent {
         mimes: Vec<String>,
     },
     WindowDragStarted {
-        gen: u64,
+        win_id: u64,
+        app_id: String,
+        title: String,
+        width: i32,
+        height: i32,
+        grab_x: f64,
+        grab_y: f64,
     },
     WindowDragEnded {
-        gen: u64,
+        win_id: u64,
     },
     DragEnded {
         gen: u64,
@@ -728,10 +734,16 @@ impl DndSockParser {
                     });
                 }
                 "window_drag_started" => out.push(DndSockEvent::WindowDragStarted {
-                    gen: json_u64(&v, "gen"),
+                    win_id: json_u64(&v, "win_id"),
+                    app_id: json_str(&v, "app_id"),
+                    title: json_str(&v, "title"),
+                    width: v.get("width").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+                    height: v.get("height").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+                    grab_x: v.get("grab_x").and_then(|n| n.as_f64()).unwrap_or(0.0),
+                    grab_y: v.get("grab_y").and_then(|n| n.as_f64()).unwrap_or(0.0),
                 }),
                 "window_drag_ended" => out.push(DndSockEvent::WindowDragEnded {
-                    gen: json_u64(&v, "gen"),
+                    win_id: json_u64(&v, "win_id"),
                 }),
                 "drag_ended" => out.push(DndSockEvent::DragEnded {
                     gen: json_u64(&v, "gen"),
@@ -795,6 +807,15 @@ struct SlotDrag {
     escaped: bool,
 }
 
+/// Desired single-toplevel portal selection, set from `--portal-window`
+/// before the target registry roundtrips so TargetState binds the toplevel
+/// list globals on the SOURCE slot connection.
+#[derive(Default)]
+struct PortalWanted {
+    wanted_title: Option<String>,
+    host_display: String,
+}
+
 #[derive(Default)]
 struct DndBridge {
     sock: Option<UnixStream>,
@@ -829,8 +850,6 @@ struct DndBridge {
     external_injected: bool,
     /// Slot number owning this bridge (for carry-file paths).
     slot: Option<u64>,
-    /// Single-toplevel portal capture presented windowed on host_display.
-    portal: PortalCapture,
 }
 
 /// Flush a Wayland connection, retrying when the socket buffer is full.
@@ -859,12 +878,12 @@ fn flush_connection(conn: &Connection) -> Result<()> {
     }
 }
 
-/// Carry-file path for a window drag: the portal selection the viewer is
-/// presenting on the host. Atomic-written on `WindowDragStarted`, cleared
-/// on `WindowDragEnded` and on shutdown (unless a button is still held).
-fn carry_file_path(slot: u64) -> Option<PathBuf> {
+/// Carry-file path for an in-flight window drag, consumed by
+/// `nori_viewer.py attach_slot` on a hot-corner slot switch. Single fixed
+/// path (no slot suffix): the drag belongs to `source_slot` inside the JSON.
+fn carry_file_path() -> Option<PathBuf> {
     let run = std::env::var("XDG_RUNTIME_DIR").ok()?;
-    Some(PathBuf::from(format!("{run}/nori-carry-{slot}")))
+    Some(PathBuf::from(format!("{run}/nori-window-carry.json")))
 }
 
 /// Atomically write the carry state (temp file + rename).
@@ -1056,18 +1075,46 @@ impl DndBridge {
                     }
                 }
             }
-            DndSockEvent::WindowDragStarted { gen } => {
-                println!("[nori-view] DnD window drag started (gen {gen})");
-                if let Some(slot) = self.slot {
-                    if let Some(path) = carry_file_path(slot) {
-                        write_carry_state(&path, &format!("{{\"gen\":{gen},\"state\":\"dragging\"}}"));
-                    }
+            DndSockEvent::WindowDragStarted {
+                win_id,
+                app_id,
+                title,
+                width,
+                height,
+                grab_x,
+                grab_y,
+            } => {
+                println!("[nori-view] DnD window drag started (win {win_id} {app_id:?} {title:?})");
+                if let (Some(slot), Some(path)) = (self.slot, carry_file_path()) {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    let payload = serde_json::json!({
+                        "source_slot": slot,
+                        "win_id": win_id,
+                        "app_id": app_id,
+                        "title": title,
+                        "width": width,
+                        "height": height,
+                        "grab_x": grab_x,
+                        "grab_y": grab_y,
+                        "ts": ts,
+                    });
+                    write_carry_state(&path, &payload.to_string());
                 }
             }
-            DndSockEvent::WindowDragEnded { gen } => {
-                println!("[nori-view] DnD window drag ended (gen {gen})");
-                if let Some(slot) = self.slot {
-                    if let Some(path) = carry_file_path(slot) {
+            DndSockEvent::WindowDragEnded { win_id } => {
+                println!("[nori-view] DnD window drag ended (win {win_id})");
+                if let Some(path) = carry_file_path() {
+                    // Only remove our own drag's file: a newer drag may have
+                    // already replaced it.
+                    let ours = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                        .and_then(|v| v.get("win_id").and_then(|w| w.as_u64()))
+                        == Some(win_id);
+                    if ours {
                         clear_carry_state(&path);
                     }
                 }
@@ -1245,84 +1292,10 @@ impl Dispatch<WlRegistry, ()> for HostState {
                 "wl_shm" => {
                     state.dnd.shm = Some(registry.bind(name, 1, qh, ()));
                 }
-                "ext_foreign_toplevel_list_v1" => {
-                    // Portal-only: normal viewers must never bind the toplevel
-                    // list (its child handles need event_created_child, and
-                    // binding is useless work outside --portal-window mode).
-                    if state.dnd.portal.wanted_title.is_some() {
-                        state.dnd.portal.toplevel_list = Some(registry.bind(name, 1, qh, ()));
-                    }
-                }
-                "ext_foreign_toplevel_image_capture_source_manager_v1" => {
-                    if state.dnd.portal.wanted_title.is_some() {
-                        state.dnd.portal.toplevel_source_mgr = Some(registry.bind(name, 1, qh, ()));
-                    }
-                }
                 _ => {}
             }
         }
     }
-}
-
-/// Match the single toplevel named by --portal-window: each listed handle is
-/// filtered by title, and on `done` the matching handle is turned into an
-/// ext_image_capture_source_v1 via the toplevel source manager — the portal
-/// capture source presented windowed on host_display.
-impl Dispatch<ExtForeignToplevelListV1, ()> for HostState {
-    event_created_child!(HostState, ExtForeignToplevelListV1, [
-        0 => (ExtForeignToplevelHandleV1, Default::default()),
-    ]);
-
-    fn event(state: &mut Self, _: &ExtForeignToplevelListV1, event: wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
-        use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::Event;
-        match event {
-            Event::Toplevel { toplevel } => {
-                state.dnd.portal.pending_handle = Some(toplevel);
-                state.dnd.portal.pending_title = None;
-                state.dnd.portal.pending_app_id = None;
-            }
-            Event::Finished => {
-                state.dnd.portal.toplevel_list = None;
-            }
-            _ => {}
-        }
-        let _ = qh;
-    }
-}
-
-impl Dispatch<ExtForeignToplevelHandleV1, ()> for HostState {
-    fn event(state: &mut Self, handle: &ExtForeignToplevelHandleV1, event: wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
-        use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::Event;
-        let portal = &mut state.dnd.portal;
-        match event {
-            Event::Title { title } => portal.pending_title = Some(title),
-            Event::AppId { app_id } => portal.pending_app_id = Some(app_id),
-            Event::Done => {
-                let wanted = portal.wanted_title.clone().unwrap_or_default();
-                let matched = portal.pending_title.as_deref() == Some(wanted.as_str())
-                    || portal.pending_app_id.as_deref() == Some(wanted.as_str());
-                if matched {
-                    if let (Some(mgr), Some(h)) = (portal.toplevel_source_mgr.clone(), portal.pending_handle.clone()) {
-                        portal.source = Some(mgr.create_source(&h, qh, ()));
-                        println!("[nori-view] Portal capture: toplevel {wanted:?} source created");
-                    }
-                }
-                portal.pending_handle = None;
-            }
-            Event::Closed => {
-                let _ = handle;
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for HostState {
-    fn event(_: &mut Self, _: &ExtForeignToplevelImageCaptureSourceManagerV1, _: wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<ExtImageCaptureSourceV1, ()> for HostState {
-    fn event(_: &mut Self, _: &ExtImageCaptureSourceV1, _: wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<WlOutput, ()> for HostState {
@@ -2168,6 +2141,11 @@ struct TargetState {
     completed: Vec<(usize, Vec<DamageRect>)>,
     /// Buffer indexes whose capture failed since the last drain.
     failed: Vec<usize>,
+    /// Portal selection: bound on the SOURCE slot (target_conn) via
+    /// ext_foreign_toplevel_list_v1; the matched toplevel's capture source
+    /// feeds the ExtCapture session instead of the full output.
+    portal_wanted: PortalWanted,
+    portal: PortalCapture,
 }
 
 impl Dispatch<WlRegistry, ()> for TargetState {
@@ -2223,10 +2201,86 @@ impl Dispatch<WlRegistry, ()> for TargetState {
                     let mgr: ZwpVirtualKeyboardManagerV1 = registry.bind(name, 1, qh, ());
                     state.virtual_keyboard_mgr = Some(mgr);
                 }
+                // Portal toplevel capture: bound on the SOURCE slot
+                // (target_conn), where the dragged window actually lives.
+                // Only in --portal-window mode.
+                "ext_foreign_toplevel_list_v1" => {
+                    if state.portal_wanted.wanted_title.is_some() {
+                        state.portal.toplevel_list = Some(registry.bind(name, 1, qh, ()));
+                    }
+                }
+                "ext_foreign_toplevel_image_capture_source_manager_v1" => {
+                    if state.portal_wanted.wanted_title.is_some() {
+                        state.portal.toplevel_source_mgr = Some(registry.bind(name, 1, qh, ()));
+                    }
+                }
                 _ => {}
             }
         }
     }
+}
+
+/// Match the single toplevel named by --portal-window on the SOURCE slot:
+/// each listed handle is filtered by title/app_id/win_id, and on `Done` the
+/// matching handle becomes an ext_image_capture_source_v1 via the toplevel
+/// source manager — the source the ExtCapture session captures instead of
+/// the full output.
+impl Dispatch<ExtForeignToplevelListV1, ()> for TargetState {
+    event_created_child!(TargetState, ExtForeignToplevelListV1, [
+        0 => (ExtForeignToplevelHandleV1, Default::default()),
+    ]);
+
+    fn event(state: &mut Self, _: &ExtForeignToplevelListV1, event: wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::Event;
+        match event {
+            Event::Toplevel { toplevel } => {
+                state.portal.pending_handle = Some(toplevel);
+                state.portal.pending_title = None;
+                state.portal.pending_app_id = None;
+            }
+            Event::Finished => {
+                state.portal.toplevel_list = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtForeignToplevelHandleV1, ()> for TargetState {
+    fn event(state: &mut Self, handle: &ExtForeignToplevelHandleV1, event: wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::Event;
+        let wanted = state.portal_wanted.wanted_title.clone().unwrap_or_default();
+        let portal = &mut state.portal;
+        match event {
+            Event::Title { title } => portal.pending_title = Some(title),
+            Event::AppId { app_id } => portal.pending_app_id = Some(app_id),
+            Event::Done => {
+                // --portal-window names a title (nori_viewer passes the drag
+                // title); also accept app_id or a stringified win_id.
+                let matched = portal.pending_title.as_deref() == Some(wanted.as_str())
+                    || portal.pending_app_id.as_deref() == Some(wanted.as_str());
+                if matched {
+                    if let (Some(mgr), Some(h)) = (portal.toplevel_source_mgr.clone(), portal.pending_handle.clone()) {
+                        portal.source = Some(mgr.create_source(&h, qh, ()));
+                        println!("[nori-view] Portal capture: toplevel {wanted:?} source created");
+                    }
+                }
+                portal.pending_handle = None;
+            }
+            Event::Closed => {
+                let _ = handle;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for TargetState {
+    fn event(_: &mut Self, _: &ExtForeignToplevelImageCaptureSourceManagerV1, _: wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<ExtImageCaptureSourceV1, ()> for TargetState {
+    fn event(_: &mut Self, _: &ExtImageCaptureSourceV1, _: wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<WlOutput, usize> for TargetState {
@@ -2291,10 +2345,6 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for TargetState {
 
 impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for TargetState {
     fn event(_: &mut Self, _: &ExtOutputImageCaptureSourceManagerV1, _: wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<ExtImageCaptureSourceV1, ()> for TargetState {
-    fn event(_: &mut Self, _: &ExtImageCaptureSourceV1, _: wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for TargetState {
@@ -2636,7 +2686,16 @@ fn main() -> Result<()> {
         frame_damage: HashMap::new(),
         completed: Vec::new(),
         failed: Vec::new(),
+        portal_wanted: PortalWanted::default(),
+        portal: PortalCapture::default(),
     };
+
+    // Portal mode must be known before the target registry roundtrips so
+    // TargetState binds the toplevel list globals on the SOURCE slot.
+    if let Some(portal_title) = args.portal_window.clone() {
+        target_state.portal_wanted.wanted_title = Some(portal_title);
+        target_state.portal_wanted.host_display = portal_host_display.clone();
+    }
 
     let _target_registry = target_conn.display().get_registry(&target_qh, ());
     target_queue.roundtrip(&mut target_state)?;
@@ -2757,13 +2816,6 @@ fn main() -> Result<()> {
         dnd: DndBridge::default(),
     };
 
-    // Portal mode must be known before the host registry roundtrips so the
-    // WlRegistry handler binds the toplevel list globals.
-    if let Some(portal_title) = args.portal_window.clone() {
-        host_state.dnd.portal.wanted_title = Some(portal_title);
-        host_state.dnd.portal.host_display = portal_host_display.clone();
-    }
-
     let _host_registry = host_conn.display().get_registry(&host_qh, ());
     host_queue.roundtrip(&mut host_state)?;
     host_queue.roundtrip(&mut host_state)?;
@@ -2819,7 +2871,9 @@ fn main() -> Result<()> {
     toplevel.set_title(window_title);
     toplevel.set_app_id(app_id);
 
-    let should_fullscreen = args.fullscreen && !args.windowed;
+    // Portal mode is always windowed: a cross-slot window portal presents as
+    // a single movable window on the destination slot, never fullscreen.
+    let should_fullscreen = args.fullscreen && !args.windowed && args.portal_window.is_none();
     if should_fullscreen {
         toplevel.set_fullscreen(None);
         host_state.is_fullscreen = true;
@@ -2854,9 +2908,9 @@ fn main() -> Result<()> {
     } else {
         println!("[nori-view] Head cursor unavailable (no shm/compositor)");
     }
-    if host_state.dnd.portal.wanted_title.is_some() {
-        let portal_title = host_state.dnd.portal.wanted_title.clone().unwrap_or_default();
-        let portal_host_display = host_state.dnd.portal.host_display.clone();
+    if target_state.portal_wanted.wanted_title.is_some() {
+        let portal_title = target_state.portal_wanted.wanted_title.clone().unwrap_or_default();
+        let portal_host_display = target_state.portal_wanted.host_display.clone();
         println!(
             "[nori-view] Portal capture: window {portal_title:?} on {portal_host_display} (windowed xdg_toplevel)"
         );
@@ -3037,10 +3091,32 @@ fn main() -> Result<()> {
     let selected_idx = target_state.selected.context("no target output selected")?;
     let target_output = target_state.outputs[selected_idx].output.clone();
 
+    // Portal mode: capture the matched single toplevel instead of the full
+    // output. The toplevel list arrives async after the registry roundtrips
+    // above, so pump the queue until the source exists (or give up and fall
+    // back to full-output capture).
+    if target_state.portal_wanted.wanted_title.is_some() && target_state.portal.source.is_none() {
+        for _ in 0..50 {
+            target_queue.roundtrip(&mut target_state)?;
+            if target_state.portal.source.is_some() {
+                break;
+            }
+        }
+        if target_state.portal.source.is_none() {
+            println!("[nori-view] Portal capture: toplevel not found; falling back to full output");
+        }
+    }
+
     let capture_backend = if let (Some(cap_mgr), Some(src_mgr)) =
         (target_state.ext_capture_mgr.clone(), target_state.ext_source_mgr.clone())
     {
-        let source = src_mgr.create_source(&target_output, &target_qh, ());
+        let source = match target_state.portal.source.clone() {
+            Some(toplevel_source) => {
+                println!("[nori-view] Capture backend: portal toplevel source (single window)");
+                toplevel_source
+            }
+            None => src_mgr.create_source(&target_output, &target_qh, ()),
+        };
         let session = cap_mgr.create_session(
             &source,
             ext_image_copy_capture_manager_v1::Options::empty(),
@@ -3356,11 +3432,20 @@ fn main() -> Result<()> {
     }
 
     // Clear carry state on shutdown unless a button is still held (the drag
-    // may still be live across a viewer restart).
+    // may still be live across a hot-corner slot switch: attach_slot on the
+    // destination slot consumes the file, so detaching here must keep it).
     if !host_state.dnd.button_held {
-        if let Some(slot) = host_state.dnd.slot {
-            if let Some(path) = carry_file_path(slot) {
-                clear_carry_state(&path);
+        if let Some(path) = carry_file_path() {
+            // Only clear our own slot's drag, never another viewer's.
+            if let Some(slot) = host_state.dnd.slot {
+                let ours = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .and_then(|v| v.get("source_slot").and_then(|s| s.as_u64()))
+                    == Some(slot);
+                if ours {
+                    clear_carry_state(&path);
+                }
             }
         }
     }
