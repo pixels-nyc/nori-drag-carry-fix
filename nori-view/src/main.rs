@@ -1246,10 +1246,17 @@ impl Dispatch<WlRegistry, ()> for HostState {
                     state.dnd.shm = Some(registry.bind(name, 1, qh, ()));
                 }
                 "ext_foreign_toplevel_list_v1" => {
-                    state.dnd.portal.toplevel_list = Some(registry.bind(name, 1, qh, ()));
+                    // Portal-only: normal viewers must never bind the toplevel
+                    // list (its child handles need event_created_child, and
+                    // binding is useless work outside --portal-window mode).
+                    if state.dnd.portal.wanted_title.is_some() {
+                        state.dnd.portal.toplevel_list = Some(registry.bind(name, 1, qh, ()));
+                    }
                 }
                 "ext_foreign_toplevel_image_capture_source_manager_v1" => {
-                    state.dnd.portal.toplevel_source_mgr = Some(registry.bind(name, 1, qh, ()));
+                    if state.dnd.portal.wanted_title.is_some() {
+                        state.dnd.portal.toplevel_source_mgr = Some(registry.bind(name, 1, qh, ()));
+                    }
                 }
                 _ => {}
             }
@@ -1262,6 +1269,10 @@ impl Dispatch<WlRegistry, ()> for HostState {
 /// ext_image_capture_source_v1 via the toplevel source manager — the portal
 /// capture source presented windowed on host_display.
 impl Dispatch<ExtForeignToplevelListV1, ()> for HostState {
+    event_created_child!(HostState, ExtForeignToplevelListV1, [
+        0 => (ExtForeignToplevelHandleV1, Default::default()),
+    ]);
+
     fn event(state: &mut Self, _: &ExtForeignToplevelListV1, event: wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::Event;
         match event {
@@ -2746,6 +2757,13 @@ fn main() -> Result<()> {
         dnd: DndBridge::default(),
     };
 
+    // Portal mode must be known before the host registry roundtrips so the
+    // WlRegistry handler binds the toplevel list globals.
+    if let Some(portal_title) = args.portal_window.clone() {
+        host_state.dnd.portal.wanted_title = Some(portal_title);
+        host_state.dnd.portal.host_display = portal_host_display.clone();
+    }
+
     let _host_registry = host_conn.display().get_registry(&host_qh, ());
     host_queue.roundtrip(&mut host_state)?;
     host_queue.roundtrip(&mut host_state)?;
@@ -2836,13 +2854,9 @@ fn main() -> Result<()> {
     } else {
         println!("[nori-view] Head cursor unavailable (no shm/compositor)");
     }
-    // Single-toplevel portal capture: present the portal selection windowed
-    // on host_display (ext_foreign_toplevel_list_v1 +
-    // ext_foreign_toplevel_image_capture_source_manager_v1 supply the
-    // toplevel source; present as a windowed xdg_toplevel).
-    if let Some(portal_title) = args.portal_window.clone() {
-        host_state.dnd.portal.wanted_title = Some(portal_title.clone());
-        host_state.dnd.portal.host_display = portal_host_display.clone();
+    if host_state.dnd.portal.wanted_title.is_some() {
+        let portal_title = host_state.dnd.portal.wanted_title.clone().unwrap_or_default();
+        let portal_host_display = host_state.dnd.portal.host_display.clone();
         println!(
             "[nori-view] Portal capture: window {portal_title:?} on {portal_host_display} (windowed xdg_toplevel)"
         );
