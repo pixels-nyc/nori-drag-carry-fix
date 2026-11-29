@@ -300,6 +300,8 @@ struct HostState {
     keyboard_events: Vec<KeyboardEvent>,
     pending_axis_source: wl_pointer::AxisSource,
     last_axis_value: [f64; 2],
+    last_axis_time: [u32; 2],
+    smooth_acc: [f64; 2],
     held_keys: HashSet<u32>,
     inhibitor_active: bool,
     mod_held: bool,
@@ -537,11 +539,17 @@ enum PointerEvent {
         source: wl_pointer::AxisSource,
     },
     AxisDiscrete {
+        time: u32,
         axis: wl_pointer::Axis,
         value: f64,
         discrete: i32,
+        source: wl_pointer::AxisSource,
     },
-    AxisStop { time: u32, axis: wl_pointer::Axis },
+    AxisStop {
+        time: u32,
+        axis: wl_pointer::Axis,
+        source: wl_pointer::AxisSource,
+    },
     Frame,
 }
 
@@ -1315,22 +1323,43 @@ impl Dispatch<WlPointer, ()> for HostState {
                 if let WEnum::Value(axis) = axis {
                     let idx = usize::from(matches!(axis, wl_pointer::Axis::HorizontalScroll));
                     state.last_axis_value[idx] = value;
+                    state.last_axis_time[idx] = time;
+                    let source = state.pending_axis_source.clone();
                     state.pointer_events.push(PointerEvent::Axis {
                         time,
                         axis,
                         value,
-                        source: state.pending_axis_source.clone(),
+                        source: source.clone(),
                     });
+                    // Smooth-only wheels (POINTER_SCROLL_FINGER) never emit
+                    // AxisDiscrete, but slot-1 Alacritty alt-screen SGR mouse
+                    // needs discrete clicks. Synthesize 1 click per 15.0 px.
+                    state.smooth_acc[idx] += value;
+                    let clicks = (state.smooth_acc[idx] / 15.0).trunc() as i32;
+                    if clicks != 0 {
+                        state.pointer_events.push(PointerEvent::AxisDiscrete {
+                            time,
+                            axis,
+                            value,
+                            discrete: clicks,
+                            source,
+                        });
+                        state.smooth_acc[idx] -= clicks as f64 * 15.0;
+                    }
                 }
             }
             wl_pointer::Event::AxisDiscrete { axis, discrete } => {
                 if let WEnum::Value(axis) = axis {
                     let idx = usize::from(matches!(axis, wl_pointer::Axis::HorizontalScroll));
                     let value = state.last_axis_value[idx];
+                    let time = state.last_axis_time[idx];
+                    state.smooth_acc[idx] = 0.0;
                     state.pointer_events.push(PointerEvent::AxisDiscrete {
+                        time,
                         axis,
                         value,
                         discrete,
+                        source: state.pending_axis_source.clone(),
                     });
                 }
             }
@@ -1338,7 +1367,11 @@ impl Dispatch<WlPointer, ()> for HostState {
                 if let WEnum::Value(axis) = axis {
                     state
                         .pointer_events
-                        .push(PointerEvent::AxisStop { time, axis });
+                        .push(PointerEvent::AxisStop {
+                            time,
+                            axis,
+                            source: state.pending_axis_source.clone(),
+                        });
                 }
             }
             wl_pointer::Event::Frame => {
@@ -2419,6 +2452,8 @@ fn main() -> Result<()> {
         keyboard_events: Vec::new(),
         pending_axis_source: wl_pointer::AxisSource::Wheel,
         last_axis_value: [0.0; 2],
+        last_axis_time: [0; 2],
+        smooth_acc: [0.0; 2],
         held_keys: HashSet::new(),
         inhibitor_active: true,
         mod_held: false,
@@ -2815,13 +2850,21 @@ fn main() -> Result<()> {
                             vp.axis(time, axis, value);
                         }
                         PointerEvent::AxisDiscrete {
+                            time,
                             axis,
                             value,
                             discrete,
+                            source,
                         } => {
-                            vp.axis_discrete(0, axis, value, discrete);
+                            vp.axis_source(source);
+                            vp.axis_discrete(time, axis, value, discrete);
                         }
-                        PointerEvent::AxisStop { time, axis } => {
+                        PointerEvent::AxisStop {
+                            time,
+                            axis,
+                            source,
+                        } => {
+                            vp.axis_source(source);
                             vp.axis_stop(time, axis);
                         }
                         PointerEvent::Frame => {
@@ -3213,6 +3256,9 @@ mod tests {
             keyboard_events: Vec::new(),
             pending_axis_source: wl_pointer::AxisSource::Wheel,
             last_axis_value: [0.0; 2],
+        last_axis_time: [0; 2],
+        smooth_acc: [0.0; 2],
+        smooth_acc: [0.0; 2],
             held_keys: HashSet::new(),
             inhibitor_active: false,
             mod_held: false,
