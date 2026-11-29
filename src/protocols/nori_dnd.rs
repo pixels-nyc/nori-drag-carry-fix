@@ -92,6 +92,11 @@ enum Response<'a> {
     WindowDragEnded {
         win_id: u64,
     },
+    WindowDragMotion {
+        win_id: u64,
+        x: f64,
+        y: f64,
+    },
     DragEnded {
         gen: u64,
         reason: &'a str,
@@ -329,6 +334,12 @@ impl NoriDndState {
 
     pub fn note_window_drag_ended(&mut self, win_id: u64) {
         self.broadcast(&Response::WindowDragEnded { win_id });
+    }
+
+    /// Throttled drag-motion telemetry for held-overlay hover hit-testing.
+    /// Coordinates are normalized 0.0..1.0 within the current output.
+    pub fn note_window_drag_motion(&mut self, win_id: u64, x: f64, y: f64) {
+        self.broadcast(&Response::WindowDragMotion { win_id, x, y });
     }
 
     /// Called from `dnd_requested`, before the source moves into the grab.

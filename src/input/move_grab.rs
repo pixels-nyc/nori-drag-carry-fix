@@ -35,6 +35,8 @@ pub struct MoveGrab {
     new_location: Point<f64, Logical>,
     event_timestamp: Option<Duration>,
     relative_delta: Option<Point<f64, Logical>>,
+    /// Last motion broadcast (for ~30 Hz throttling of drag telemetry).
+    last_motion_sent: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +70,7 @@ impl MoveGrab {
             new_location: location,
             event_timestamp: None,
             relative_delta: None,
+            last_motion_sent: None,
         })
     }
 
@@ -280,9 +283,29 @@ impl MoveGrab {
                 let ongoing = data.niri.layout.interactive_move_update(
                     &self.window,
                     delta,
-                    output,
+                    output.clone(),
                     pos_within_output,
                 );
+                // Drag-motion telemetry for held-overlay hover hit-testing
+                // (~30 Hz, normalized 0.0..1.0 within the current output).
+                let now = std::time::Instant::now();
+                let due = self
+                    .last_motion_sent
+                    .is_none_or(|t| now.duration_since(t).as_millis() >= 33);
+                if due {
+                    if let Some(mode) = output.current_mode() {
+                        let size = mode.size;
+                        if size.w > 0 && size.h > 0 {
+                            let win_id = self.window.id() as u64;
+                            data.niri.nori_dnd.note_window_drag_motion(
+                                win_id,
+                                (pos_within_output.x / size.w as f64).clamp(0.0, 1.0),
+                                (pos_within_output.y / size.h as f64).clamp(0.0, 1.0),
+                            );
+                            self.last_motion_sent = Some(now);
+                        }
+                    }
+                }
                 if ongoing {
                     // FIXME: only redraw the previous and the new output.
                     data.niri.queue_redraw_all();
