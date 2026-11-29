@@ -791,10 +791,9 @@ struct PortalCapture {
     host_display: String,
     toplevel_list: Option<ExtForeignToplevelListV1>,
     toplevel_source_mgr: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
-    /// Handle matched by title, awaiting its capture source.
-    pending_handle: Option<ExtForeignToplevelHandleV1>,
-    pending_title: Option<String>,
-    pending_app_id: Option<String>,
+    /// Per-handle metadata keyed by ObjectId so multiple toplevels arriving in
+    /// one batch don't clobber each other before `Done`.
+    handles: HashMap<ObjectId, (ExtForeignToplevelHandleV1, Option<String>, Option<String>)>,
     /// Live capture source for the matched single toplevel.
     source: Option<ExtImageCaptureSourceV1>,
 }
@@ -2234,9 +2233,10 @@ impl Dispatch<ExtForeignToplevelListV1, ()> for TargetState {
         use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::Event;
         match event {
             Event::Toplevel { toplevel } => {
-                state.portal.pending_handle = Some(toplevel);
-                state.portal.pending_title = None;
-                state.portal.pending_app_id = None;
+                state
+                    .portal
+                    .handles
+                    .insert(toplevel.id(), (toplevel, None, None));
             }
             Event::Finished => {
                 state.portal.toplevel_list = None;
@@ -2251,24 +2251,34 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for TargetState {
         use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::Event;
         let wanted = state.portal_wanted.wanted_title.clone().unwrap_or_default();
         let portal = &mut state.portal;
+        let hid = handle.id();
         match event {
-            Event::Title { title } => portal.pending_title = Some(title),
-            Event::AppId { app_id } => portal.pending_app_id = Some(app_id),
+            Event::Title { title } => {
+                if let Some(entry) = portal.handles.get_mut(&hid) {
+                    entry.1 = Some(title);
+                }
+            }
+            Event::AppId { app_id } => {
+                if let Some(entry) = portal.handles.get_mut(&hid) {
+                    entry.2 = Some(app_id);
+                }
+            }
             Event::Done => {
-                // --portal-window names a title (nori_viewer passes the drag
-                // title); also accept app_id or a stringified win_id.
-                let matched = portal.pending_title.as_deref() == Some(wanted.as_str())
-                    || portal.pending_app_id.as_deref() == Some(wanted.as_str());
-                if matched {
-                    if let (Some(mgr), Some(h)) = (portal.toplevel_source_mgr.clone(), portal.pending_handle.clone()) {
-                        portal.source = Some(mgr.create_source(&h, qh, ()));
-                        println!("[nori-view] Portal capture: toplevel {wanted:?} source created");
+                if portal.source.is_none() {
+                    if let Some((h, title, app_id)) = portal.handles.get(&hid) {
+                        let matched = title.as_deref() == Some(wanted.as_str())
+                            || app_id.as_deref() == Some(wanted.as_str());
+                        if matched {
+                            if let Some(mgr) = portal.toplevel_source_mgr.clone() {
+                                portal.source = Some(mgr.create_source(h, qh, ()));
+                                println!("[nori-view] Portal capture: toplevel {wanted:?} source created");
+                            }
+                        }
                     }
                 }
-                portal.pending_handle = None;
             }
             Event::Closed => {
-                let _ = handle;
+                portal.handles.remove(&hid);
             }
             _ => {}
         }

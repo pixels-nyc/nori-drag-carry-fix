@@ -185,6 +185,19 @@ pub struct NoriDndState {
     current: Option<DragExport>,
     external: Option<ExternalDrag>,
     tx: Option<Sender<DndIpcMsg>>,
+    /// True if a hot corner fired while a host window drag was active;
+    /// prevents `note_window_drag_ended` from deleting the carry file before
+    /// `nori_viewer.py attach_slot` consumes it.
+    hot_corner_during_drag: bool,
+}
+
+fn host_carry_file_path() -> std::path::PathBuf {
+    if let Ok(run) = std::env::var("XDG_RUNTIME_DIR") {
+        std::path::PathBuf::from(format!("{run}/nori-window-carry.json"))
+    } else {
+        let uid = unsafe { libc::getuid() };
+        std::path::PathBuf::from(format!("/run/user/{uid}/nori-window-carry.json"))
+    }
 }
 
 /// A host drag injected into the slot by the viewer (milestone 2).
@@ -300,6 +313,10 @@ impl NoriDndState {
         self.watchers.retain_mut(|w| send_line(w, value).is_ok());
     }
 
+    pub fn note_hot_corner_fired(&mut self) {
+        self.hot_corner_during_drag = true;
+    }
+
     pub fn note_window_drag_started(
         &mut self,
         win_id: u64,
@@ -310,6 +327,7 @@ impl NoriDndState {
         grab_x: f64,
         grab_y: f64,
     ) {
+        self.hot_corner_during_drag = false;
         self.broadcast(&Response::WindowDragStarted {
             win_id,
             app_id,
@@ -319,10 +337,49 @@ impl NoriDndState {
             grab_x,
             grab_y,
         });
+        // Host compositor (wayland-1) has no NORI_HEADLESS_SLOT and no
+        // nori-view watcher, so write the carry handoff file directly.
+        if slot_id().is_none() {
+            let path = host_carry_file_path();
+            let tmp = path.with_extension("json.tmp");
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            let payload = serde_json::json!({
+                "source_slot": 0,
+                "win_id": win_id,
+                "app_id": app_id,
+                "title": title,
+                "width": width,
+                "height": height,
+                "grab_x": grab_x,
+                "grab_y": grab_y,
+                "ts": ts,
+            });
+            if std::fs::write(&tmp, payload.to_string()).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
     }
 
     pub fn note_window_drag_ended(&mut self, win_id: u64) {
         self.broadcast(&Response::WindowDragEnded { win_id });
+        if slot_id().is_none() {
+            let keep = self.hot_corner_during_drag;
+            self.hot_corner_during_drag = false;
+            if !keep {
+                let path = host_carry_file_path();
+                let ours = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .and_then(|v| v.get("win_id").and_then(|w| w.as_u64()))
+                    == Some(win_id);
+                if ours {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
     }
 
     /// Called from `dnd_requested`, before the source moves into the grab.

@@ -963,6 +963,27 @@ impl State {
                         ),
                         None,
                     );
+                    // Mirror lock state to the OVERLAY-layer oversight pill, which
+                    // renders above fullscreen slot viewers where swaync
+                    // notifications land hidden on slot 0 behind the viewer.
+                    // The `locked` tone persists; `steer` auto-hides after ~2s.
+                    let (pill_text, pill_tone) = if is_active {
+                        (
+                            "SESSION LOCKED - input to session - Mod+Esc to unlock",
+                            "locked",
+                        )
+                    } else {
+                        ("INPUT UNLOCKED - routed to host", "steer")
+                    };
+                    spawn(
+                        vec![
+                            "atop".to_string(),
+                            "pill".to_string(),
+                            pill_tone.to_string(),
+                            pill_text.to_string(),
+                        ],
+                        None,
+                    );
                 }
             }
             Action::CloseWindow => {
@@ -2676,6 +2697,7 @@ impl State {
             return;
         }
         if self.niri.should_fire_hot_corner() {
+            self.niri.nori_dnd.note_hot_corner_fired();
             self.do_action(action, false);
         }
     }
