@@ -2697,7 +2697,6 @@ impl State {
             return;
         }
         if self.niri.should_fire_hot_corner() {
-            self.niri.nori_dnd.note_hot_corner_fired();
             self.do_action(action, false);
         }
     }

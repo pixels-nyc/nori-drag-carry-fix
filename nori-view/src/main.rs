@@ -877,27 +877,6 @@ fn flush_connection(conn: &Connection) -> Result<()> {
     }
 }
 
-/// Carry-file path for an in-flight window drag, consumed by
-/// `nori_viewer.py attach_slot` on a hot-corner slot switch. Single fixed
-/// path (no slot suffix): the drag belongs to `source_slot` inside the JSON.
-fn carry_file_path() -> Option<PathBuf> {
-    let run = std::env::var("XDG_RUNTIME_DIR").ok()?;
-    Some(PathBuf::from(format!("{run}/nori-window-carry.json")))
-}
-
-/// Atomically write the carry state (temp file + rename).
-fn write_carry_state(path: &Path, contents: &str) {
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, contents).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
-}
-
-/// Remove any carry state file.
-fn clear_carry_state(path: &Path) {
-    let _ = std::fs::remove_file(path);
-}
-
 /// Write through a non-blocking socket, waiting for POLLOUT when full.
 fn write_all_nonblocking(sock: &UnixStream, mut buf: &[u8]) {
     let mut s = sock;
@@ -1078,45 +1057,14 @@ impl DndBridge {
                 win_id,
                 app_id,
                 title,
-                width,
-                height,
-                grab_x,
-                grab_y,
+                ..
             } => {
+                // Carry state lives in zaxis_hud (held overlay), not files:
+                // just log here; the HUD subscribes to the same socket.
                 println!("[nori-view] DnD window drag started (win {win_id} {app_id:?} {title:?})");
-                if let (Some(slot), Some(path)) = (self.slot, carry_file_path()) {
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs_f64())
-                        .unwrap_or(0.0);
-                    let payload = serde_json::json!({
-                        "source_slot": slot,
-                        "win_id": win_id,
-                        "app_id": app_id,
-                        "title": title,
-                        "width": width,
-                        "height": height,
-                        "grab_x": grab_x,
-                        "grab_y": grab_y,
-                        "ts": ts,
-                    });
-                    write_carry_state(&path, &payload.to_string());
-                }
             }
             DndSockEvent::WindowDragEnded { win_id } => {
                 println!("[nori-view] DnD window drag ended (win {win_id})");
-                if let Some(path) = carry_file_path() {
-                    // Only remove our own drag's file: a newer drag may have
-                    // already replaced it.
-                    let ours = std::fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                        .and_then(|v| v.get("win_id").and_then(|w| w.as_u64()))
-                        == Some(win_id);
-                    if ours {
-                        clear_carry_state(&path);
-                    }
-                }
             }
             DndSockEvent::DragEnded { gen } => {
                 if self.drag.as_ref().is_some_and(|drag| drag.gen == gen) {
@@ -3441,24 +3389,6 @@ fn main() -> Result<()> {
         }
     }
 
-    // Clear carry state on shutdown unless a button is still held (the drag
-    // may still be live across a hot-corner slot switch: attach_slot on the
-    // destination slot consumes the file, so detaching here must keep it).
-    if !host_state.dnd.button_held {
-        if let Some(path) = carry_file_path() {
-            // Only clear our own slot's drag, never another viewer's.
-            if let Some(slot) = host_state.dnd.slot {
-                let ours = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                    .and_then(|v| v.get("source_slot").and_then(|s| s.as_u64()))
-                    == Some(slot);
-                if ours {
-                    clear_carry_state(&path);
-                }
-            }
-        }
-    }
     println!("[nori-view] Shutting down Zero-Copy DMA-BUF Bridge");
     Ok(())
 }
