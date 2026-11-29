@@ -293,17 +293,15 @@ impl MoveGrab {
                     .last_motion_sent
                     .is_none_or(|t| now.duration_since(t).as_millis() >= 33);
                 if due {
-                    if let Some(mode) = output.current_mode() {
-                        let size = mode.size;
-                        if size.w > 0 && size.h > 0 {
-                            let win_id = self.window.id() as u64;
-                            data.niri.nori_dnd.note_window_drag_motion(
-                                win_id,
-                                (pos_within_output.x / size.w as f64).clamp(0.0, 1.0),
-                                (pos_within_output.y / size.h as f64).clamp(0.0, 1.0),
-                            );
-                            self.last_motion_sent = Some(now);
-                        }
+                    let size = crate::utils::output_size(&output);
+                    if size.w > 0.0 && size.h > 0.0 {
+                        let win_id = self.window.id() as u64;
+                        data.niri.nori_dnd.note_window_drag_motion(
+                            win_id,
+                            (pos_within_output.x / size.w).clamp(0.0, 1.0),
+                            (pos_within_output.y / size.h).clamp(0.0, 1.0),
+                        );
+                        self.last_motion_sent = Some(now);
                     }
                 }
                 if ongoing {
