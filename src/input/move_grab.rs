@@ -79,7 +79,38 @@ impl MoveGrab {
         (self.gesture == GestureState::ViewOffset).then_some(&self.start_output)
     }
 
+    fn window_drag_info(&self, data: &State) -> (u64, String, String, i32, i32) {
+        let win_id = self.window.id() as u64;
+        let size = self.window.geometry().size;
+        let (app_id, title) = self
+            .window
+            .toplevel()
+            .map(|toplevel| {
+                crate::utils::with_toplevel_role(toplevel, |role| {
+                    (
+                        role.app_id.clone().unwrap_or_default(),
+                        role.title.clone().unwrap_or_default(),
+                    )
+                })
+            })
+            .unwrap_or_default();
+        // Mapped tiles use the window's own size; fall back to geometry size.
+        let (width, height) = data
+            .niri
+            .layout
+            .windows()
+            .find(|(_, mapped)| mapped.window == self.window)
+            .map(|(_, mapped)| {
+                use crate::layout::LayoutElement;
+                let s = mapped.size();
+                (s.w, s.h)
+            })
+            .unwrap_or((size.w, size.h));
+        (win_id, app_id, title, width, height)
+    }
+
     fn on_ungrab(&mut self, data: &mut State) {
+        let win_id = self.window.id() as u64;
         let layout = &mut data.niri.layout;
         match self.gesture {
             GestureState::Recognizing => {
@@ -100,7 +131,10 @@ impl MoveGrab {
 
                 layout.activate_window(&self.window);
             }
-            GestureState::Move => layout.interactive_move_end(&self.window),
+            GestureState::Move => {
+                layout.interactive_move_end(&self.window);
+                data.niri.nori_dnd.note_window_drag_ended(win_id);
+            }
             GestureState::ViewOffset => {
                 layout.view_offset_gesture_end(Some(false));
             }
@@ -127,6 +161,20 @@ impl MoveGrab {
         }
 
         self.gesture = GestureState::Move;
+
+        {
+            let (win_id, app_id, title, width, height) = self.window_drag_info(data);
+            let grab = self.start_data.location() - self.window.geometry().loc.to_f64();
+            data.niri.nori_dnd.note_window_drag_started(
+                win_id,
+                &app_id,
+                &title,
+                width,
+                height,
+                grab.x,
+                grab.y,
+            );
+        }
 
         if !self.start_data.is_touch() {
             data.niri

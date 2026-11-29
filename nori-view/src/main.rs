@@ -35,7 +35,12 @@ use wayland_client::protocol::{
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_client::backend::ObjectId;
 
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
+    ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+    ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1,
+};
 use wayland_protocols::ext::image_capture_source::v1::client::{
+    ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
     ext_image_capture_source_v1::ExtImageCaptureSourceV1,
     ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
 };
@@ -94,6 +99,14 @@ struct Args {
     /// Host Wayland display socket name or path (defaults to WAYLAND_DISPLAY)
     #[arg(long)]
     host: Option<String>,
+
+    /// Host Wayland display for the portal window (prefer over WAYLAND_DISPLAY)
+    #[arg(long)]
+    host_display: Option<String>,
+
+    /// Present the single-toplevel portal capture as a windowed portal view
+    #[arg(long)]
+    portal_window: Option<String>,
 
     /// Target output name to capture (e.g. headless-1)
     #[arg(short, long, default_value = "headless-1")]
@@ -621,6 +634,12 @@ enum DndSockEvent {
         gen: u64,
         mimes: Vec<String>,
     },
+    WindowDragStarted {
+        gen: u64,
+    },
+    WindowDragEnded {
+        gen: u64,
+    },
     DragEnded {
         gen: u64,
     },
@@ -708,6 +727,12 @@ impl DndSockParser {
                         mimes,
                     });
                 }
+                "window_drag_started" => out.push(DndSockEvent::WindowDragStarted {
+                    gen: json_u64(&v, "gen"),
+                }),
+                "window_drag_ended" => out.push(DndSockEvent::WindowDragEnded {
+                    gen: json_u64(&v, "gen"),
+                }),
                 "drag_ended" => out.push(DndSockEvent::DragEnded {
                     gen: json_u64(&v, "gen"),
                 }),
@@ -742,6 +767,24 @@ impl DndSockParser {
         }
         out
     }
+}
+
+/// Portal capture: single-toplevel capture via ext_foreign_toplevel_list_v1 +
+/// ext_foreign_toplevel_image_capture_source_manager_v1, presented on
+/// host_display (--host-display, preferring it over WAYLAND_DISPLAY) as a
+/// windowed xdg_toplevel.
+#[derive(Default)]
+struct PortalCapture {
+    wanted_title: Option<String>,
+    host_display: String,
+    toplevel_list: Option<ExtForeignToplevelListV1>,
+    toplevel_source_mgr: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
+    /// Handle matched by title, awaiting its capture source.
+    pending_handle: Option<ExtForeignToplevelHandleV1>,
+    pending_title: Option<String>,
+    pending_app_id: Option<String>,
+    /// Live capture source for the matched single toplevel.
+    source: Option<ExtImageCaptureSourceV1>,
 }
 
 #[derive(Default)]
@@ -784,6 +827,10 @@ struct DndBridge {
     incoming_mimes: Vec<String>,
     host_drag_active: bool,
     external_injected: bool,
+    /// Slot number owning this bridge (for carry-file paths).
+    slot: Option<u64>,
+    /// Single-toplevel portal capture presented windowed on host_display.
+    portal: PortalCapture,
 }
 
 /// Flush a Wayland connection, retrying when the socket buffer is full.
@@ -810,6 +857,27 @@ fn flush_connection(conn: &Connection) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// Carry-file path for a window drag: the portal selection the viewer is
+/// presenting on the host. Atomic-written on `WindowDragStarted`, cleared
+/// on `WindowDragEnded` and on shutdown (unless a button is still held).
+fn carry_file_path(slot: u64) -> Option<PathBuf> {
+    let run = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    Some(PathBuf::from(format!("{run}/nori-carry-{slot}")))
+}
+
+/// Atomically write the carry state (temp file + rename).
+fn write_carry_state(path: &Path, contents: &str) {
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, contents).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Remove any carry state file.
+fn clear_carry_state(path: &Path) {
+    let _ = std::fs::remove_file(path);
 }
 
 /// Write through a non-blocking socket, waiting for POLLOUT when full.
@@ -988,6 +1056,22 @@ impl DndBridge {
                     }
                 }
             }
+            DndSockEvent::WindowDragStarted { gen } => {
+                println!("[nori-view] DnD window drag started (gen {gen})");
+                if let Some(slot) = self.slot {
+                    if let Some(path) = carry_file_path(slot) {
+                        write_carry_state(&path, &format!("{{\"gen\":{gen},\"state\":\"dragging\"}}"));
+                    }
+                }
+            }
+            DndSockEvent::WindowDragEnded { gen } => {
+                println!("[nori-view] DnD window drag ended (gen {gen})");
+                if let Some(slot) = self.slot {
+                    if let Some(path) = carry_file_path(slot) {
+                        clear_carry_state(&path);
+                    }
+                }
+            }
             DndSockEvent::DragEnded { gen } => {
                 if self.drag.as_ref().is_some_and(|drag| drag.gen == gen) {
                     println!("[nori-view] DnD slot drag ended (gen {gen})");
@@ -1161,10 +1245,73 @@ impl Dispatch<WlRegistry, ()> for HostState {
                 "wl_shm" => {
                     state.dnd.shm = Some(registry.bind(name, 1, qh, ()));
                 }
+                "ext_foreign_toplevel_list_v1" => {
+                    state.dnd.portal.toplevel_list = Some(registry.bind(name, 1, qh, ()));
+                }
+                "ext_foreign_toplevel_image_capture_source_manager_v1" => {
+                    state.dnd.portal.toplevel_source_mgr = Some(registry.bind(name, 1, qh, ()));
+                }
                 _ => {}
             }
         }
     }
+}
+
+/// Match the single toplevel named by --portal-window: each listed handle is
+/// filtered by title, and on `done` the matching handle is turned into an
+/// ext_image_capture_source_v1 via the toplevel source manager — the portal
+/// capture source presented windowed on host_display.
+impl Dispatch<ExtForeignToplevelListV1, ()> for HostState {
+    fn event(state: &mut Self, _: &ExtForeignToplevelListV1, event: wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::Event;
+        match event {
+            Event::Toplevel { toplevel } => {
+                state.dnd.portal.pending_handle = Some(toplevel);
+                state.dnd.portal.pending_title = None;
+                state.dnd.portal.pending_app_id = None;
+            }
+            Event::Finished => {
+                state.dnd.portal.toplevel_list = None;
+            }
+            _ => {}
+        }
+        let _ = qh;
+    }
+}
+
+impl Dispatch<ExtForeignToplevelHandleV1, ()> for HostState {
+    fn event(state: &mut Self, handle: &ExtForeignToplevelHandleV1, event: wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::Event;
+        let portal = &mut state.dnd.portal;
+        match event {
+            Event::Title { title } => portal.pending_title = Some(title),
+            Event::AppId { app_id } => portal.pending_app_id = Some(app_id),
+            Event::Done => {
+                let wanted = portal.wanted_title.clone().unwrap_or_default();
+                let matched = portal.pending_title.as_deref() == Some(wanted.as_str())
+                    || portal.pending_app_id.as_deref() == Some(wanted.as_str());
+                if matched {
+                    if let (Some(mgr), Some(h)) = (portal.toplevel_source_mgr.clone(), portal.pending_handle.clone()) {
+                        portal.source = Some(mgr.create_source(&h, qh, ()));
+                        println!("[nori-view] Portal capture: toplevel {wanted:?} source created");
+                    }
+                }
+                portal.pending_handle = None;
+            }
+            Event::Closed => {
+                let _ = handle;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for HostState {
+    fn event(_: &mut Self, _: &ExtForeignToplevelImageCaptureSourceManagerV1, _: wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<ExtImageCaptureSourceV1, ()> for HostState {
+    fn event(_: &mut Self, _: &ExtImageCaptureSourceV1, _: wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
 impl Dispatch<WlOutput, ()> for HostState {
@@ -2424,7 +2571,12 @@ fn main() -> Result<()> {
         "wayland-nori-1".to_string()
     };
 
-    let host_display = args.host.unwrap_or_else(|| {
+    // --host-display is preferred over --host and WAYLAND_DISPLAY for the
+    // portal window; the main host surface keeps the legacy resolution.
+    let host_display = args.host_display.clone().or(args.host.clone()).unwrap_or_else(|| {
+        std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-1".to_string())
+    });
+    let portal_host_display = args.host_display.clone().or_else(|| args.host.clone()).unwrap_or_else(|| {
         std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-1".to_string())
     });
 
@@ -2684,8 +2836,20 @@ fn main() -> Result<()> {
     } else {
         println!("[nori-view] Head cursor unavailable (no shm/compositor)");
     }
+    // Single-toplevel portal capture: present the portal selection windowed
+    // on host_display (ext_foreign_toplevel_list_v1 +
+    // ext_foreign_toplevel_image_capture_source_manager_v1 supply the
+    // toplevel source; present as a windowed xdg_toplevel).
+    if let Some(portal_title) = args.portal_window.clone() {
+        host_state.dnd.portal.wanted_title = Some(portal_title.clone());
+        host_state.dnd.portal.host_display = portal_host_display.clone();
+        println!(
+            "[nori-view] Portal capture: window {portal_title:?} on {portal_host_display} (windowed xdg_toplevel)"
+        );
+    }
     let slot_no = args.slot.or_else(|| parse_slot_from_display(&target_display));
     if let Some(slot) = slot_no {
+        host_state.dnd.slot = Some(slot as u64);
         let path = std::env::var("XDG_RUNTIME_DIR")
             .map(|run| format!("{run}/nori-dnd-{slot}.sock"))
             .unwrap_or_default();
@@ -3177,6 +3341,15 @@ fn main() -> Result<()> {
         }
     }
 
+    // Clear carry state on shutdown unless a button is still held (the drag
+    // may still be live across a viewer restart).
+    if !host_state.dnd.button_held {
+        if let Some(slot) = host_state.dnd.slot {
+            if let Some(path) = carry_file_path(slot) {
+                clear_carry_state(&path);
+            }
+        }
+    }
     println!("[nori-view] Shutting down Zero-Copy DMA-BUF Bridge");
     Ok(())
 }

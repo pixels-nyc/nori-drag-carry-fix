@@ -74,6 +74,18 @@ enum Response<'a> {
         mimes: &'a [String],
         actions: &'a [String],
     },
+    WindowDragStarted {
+        win_id: u64,
+        app_id: &'a str,
+        title: &'a str,
+        width: i32,
+        height: i32,
+        grab_x: f64,
+        grab_y: f64,
+    },
+    WindowDragEnded {
+        win_id: u64,
+    },
     DragEnded {
         gen: u64,
         reason: &'a str,
@@ -286,6 +298,31 @@ fn send_line(stream: &mut UnixStream, value: &Response) -> std::io::Result<()> {
 impl NoriDndState {
     fn broadcast(&mut self, value: &Response) {
         self.watchers.retain_mut(|w| send_line(w, value).is_ok());
+    }
+
+    pub fn note_window_drag_started(
+        &mut self,
+        win_id: u64,
+        app_id: &str,
+        title: &str,
+        width: i32,
+        height: i32,
+        grab_x: f64,
+        grab_y: f64,
+    ) {
+        self.broadcast(&Response::WindowDragStarted {
+            win_id,
+            app_id,
+            title,
+            width,
+            height,
+            grab_x,
+            grab_y,
+        });
+    }
+
+    pub fn note_window_drag_ended(&mut self, win_id: u64) {
+        self.broadcast(&Response::WindowDragEnded { win_id });
     }
 
     /// Called from `dnd_requested`, before the source moves into the grab.
@@ -818,6 +855,36 @@ mod tests {
         let back: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(back["event"], "drag_started");
         assert_eq!(back["gen"], 3);
+    }
+
+    #[test]
+    fn window_drag_framing() {
+        let start = serde_json::to_string(&Response::WindowDragStarted {
+            win_id: 42,
+            app_id: "org.test.App",
+            title: "Test",
+            width: 800,
+            height: 600,
+            grab_x: 10.5,
+            grab_y: 20.0,
+        })
+        .unwrap();
+        assert!(!start.contains('\n'));
+        let back: serde_json::Value = serde_json::from_str(&start).unwrap();
+        assert_eq!(back["event"], "window_drag_started");
+        assert_eq!(back["win_id"], 42);
+        assert_eq!(back["app_id"], "org.test.App");
+        assert_eq!(back["title"], "Test");
+        assert_eq!(back["width"], 800);
+        assert_eq!(back["height"], 600);
+        assert_eq!(back["grab_x"], 10.5);
+        assert_eq!(back["grab_y"], 20.0);
+
+        let end = serde_json::to_string(&Response::WindowDragEnded { win_id: 42 }).unwrap();
+        assert!(!end.contains('\n'));
+        let back: serde_json::Value = serde_json::from_str(&end).unwrap();
+        assert_eq!(back["event"], "window_drag_ended");
+        assert_eq!(back["win_id"], 42);
     }
 
     #[test]
