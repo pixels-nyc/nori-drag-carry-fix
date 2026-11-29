@@ -5,6 +5,7 @@ pub mod mutter_x11_interop;
 pub mod nori_dnd;
 pub mod output_management;
 pub mod screencopy;
+pub mod toplevel_capture_source;
 pub mod virtual_keyboard;
 pub mod virtual_pointer;
 

@@ -90,6 +90,20 @@ impl ForeignToplevelManagerState {
             toplevels: HashMap::new(),
         }
     }
+
+    /// Resolve a toplevel handle resource to its (surface, output) by
+    /// resource identity. Used by the toplevel capture source manager.
+    pub fn resolve_handle(
+        &self,
+        handle: &ExtForeignToplevelHandleV1,
+    ) -> Option<(WlSurface, Output)> {
+        for (surface, data) in &self.toplevels {
+            if data.ext_list_instances.iter().any(|h| h == handle) {
+                return data.output.clone().map(|output| (surface.clone(), output));
+            }
+        }
+        None
+    }
 }
 
 pub fn refresh(state: &mut State) {

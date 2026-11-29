@@ -280,6 +280,24 @@ pub fn frame_success_after_sync<T>(
 
 impl ImageCaptureSourceHandler for State {}
 
+impl crate::protocols::toplevel_capture_source::ToplevelCaptureSourceHandler for State {
+    fn toplevel_capture_source_manager_state(
+        &mut self,
+    ) -> &mut crate::protocols::toplevel_capture_source::ToplevelCaptureSourceManagerState {
+        &mut self.niri.toplevel_capture_source_manager_state
+    }
+
+    fn resolve_toplevel_source(
+        &mut self,
+        handle: &smithay::reexports::wayland_protocols::ext::foreign_toplevel_list::v1::server::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
+    ) -> Option<(
+        smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        smithay::output::Output,
+    )> {
+        self.niri.foreign_toplevel_state.resolve_handle(handle)
+    }
+}
+
 impl OutputCaptureSourceHandler for State {
     fn output_capture_source_state(&mut self) -> &mut OutputCaptureSourceState {
         &mut self.niri.output_capture_source_state

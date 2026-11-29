@@ -86,6 +86,8 @@ use smithay::wayland::idle_notify::IdleNotifierState;
 use smithay::wayland::image_capture_source::{
     ImageCaptureSource, ImageCaptureSourceState, OutputCaptureSourceState,
 };
+
+use crate::protocols::toplevel_capture_source::ToplevelCaptureSourceManagerState;
 use smithay::wayland::image_copy_capture::{CaptureFailureReason, ImageCopyCaptureState};
 use smithay::wayland::input_method::InputMethodManagerState;
 use smithay::wayland::keyboard_shortcuts_inhibit::{
@@ -307,6 +309,7 @@ pub struct Niri {
     pub screencopy_state: ScreencopyManagerState,
     pub image_capture_source_state: ImageCaptureSourceState,
     pub output_capture_source_state: OutputCaptureSourceState,
+    pub toplevel_capture_source_manager_state: ToplevelCaptureSourceManagerState,
     pub image_copy_capture_state: ImageCopyCaptureState,
     pub output_management_state: OutputManagementManagerState,
     pub viewporter_state: ViewporterState,
@@ -2540,6 +2543,11 @@ impl Niri {
             &display_handle,
             client_is_unrestricted,
         );
+        let toplevel_capture_source_manager_state =
+            ToplevelCaptureSourceManagerState::new::<State, _>(
+                &display_handle,
+                client_is_unrestricted,
+            );
         let image_copy_capture_state = ImageCopyCaptureState::new_with_filter::<State, _>(
             &display_handle,
             client_is_unrestricted,
@@ -2781,6 +2789,7 @@ impl Niri {
             screencopy_state,
             image_capture_source_state,
             output_capture_source_state,
+            toplevel_capture_source_manager_state,
             image_copy_capture_state,
             image_copy_sessions: Vec::new(),
             image_copy_cursor_sessions: Vec::new(),
@@ -3274,6 +3283,7 @@ impl Niri {
             layer_map.arrange();
         }
 
+        crate::layer::prune_expired_sticky_holds(output, self.clock.now());
         self.layout.update_output_size(output);
 
         if let Some(state) = self.output_state.get_mut(output) {
