@@ -5835,6 +5835,32 @@ impl Niri {
         res
     }
 
+    /// Render a single window's surface tree at origin (0, 0) for toplevel
+    /// capture. Unlike full-output render, no desktop, layers, or pointer —
+    /// just the window, so a portal can never recurse into itself.
+    pub fn render_single_window<R: NiriRenderer>(
+        &self,
+        ctx: RenderCtx<R>,
+        surface: &WlSurface,
+        scale: Scale<f64>,
+        push: &mut dyn FnMut(OutputRenderElements<R>),
+    ) {
+        use crate::render_helpers::surface::push_elements_from_surface_tree;
+        use smithay::backend::renderer::element::Kind;
+
+        push_elements_from_surface_tree(
+            ctx.renderer,
+            surface,
+            Point::<i32, Physical>::from((0, 0)),
+            scale,
+            1.0,
+            Kind::Unspecified,
+            &mut |elem| {
+                push(OutputRenderElements::Wayland(elem));
+            },
+        );
+    }
+
     pub fn render_for_image_copy_capture(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -5870,6 +5896,22 @@ impl Niri {
                 continue;
             }
 
+            // Toplevel source: capture just the window, not the whole output.
+            // Resolves even while the window is parked on another workspace.
+            let toplevel_surface =
+                crate::protocols::toplevel_capture_source::toplevel_source_surface(&s.session.source());
+            let toplevel_win_size = toplevel_surface.as_ref().and_then(|surf| {
+                self.layout.find_window_and_output(surf).map(|(mapped, _)| {
+                    use crate::layout::LayoutElement;
+                    use smithay::utils::Physical;
+                    let phys = mapped.size().to_f64().to_physical(scale);
+                    let w = (phys.w.ceil() as i32).max(1);
+                    let h = (phys.h.ceil() as i32).max(1);
+                    Size::<i32, Physical>::from((w, h))
+                })
+            });
+            let cap_size = toplevel_win_size.unwrap_or(size);
+
             // Recreate the damage tracker if the output changed.
             let OutputModeSource::Static {
                 size: last_size,
@@ -5879,24 +5921,41 @@ impl Niri {
             else {
                 unreachable!("damage tracker must have static mode");
             };
-            if size != last_size || scale != last_scale || transform != last_transform {
-                s.damage_tracker = OutputDamageTracker::new(size, scale, transform);
+            if cap_size != last_size || scale != last_scale || transform != last_transform {
+                s.damage_tracker = OutputDamageTracker::new(cap_size, scale, transform);
             }
 
             let draw_cursor = s.session.draw_cursor();
-            let cached = &mut cached_elements[usize::from(draw_cursor)];
-            let elements = cached.get_or_insert_with(|| {
+            // Toplevel captures render per-session (single window at origin);
+            // output captures share the cached full-output elements.
+            let toplevel_elements;
+            let elements: &Vec<OutputRenderElements<GlesRenderer>> = if toplevel_surface.is_some() && toplevel_win_size.is_some() {
                 let ctx = RenderCtx {
                     renderer: &mut *renderer,
                     target: RenderTarget::ScreenCapture,
                     xray: None,
                 };
-                let mut elements = Vec::new();
-                self.render(ctx, output, draw_cursor, &mut |elem| {
-                    elements.push(elem);
+                let mut els = Vec::new();
+                self.render_single_window(ctx, toplevel_surface.as_ref().unwrap(), scale, &mut |elem| {
+                    els.push(elem);
                 });
-                elements
-            });
+                toplevel_elements = els;
+                &toplevel_elements
+            } else {
+                let cached = &mut cached_elements[usize::from(draw_cursor)];
+                cached.get_or_insert_with(|| {
+                    let ctx = RenderCtx {
+                        renderer: &mut *renderer,
+                        target: RenderTarget::ScreenCapture,
+                        xray: None,
+                    };
+                    let mut elements = Vec::new();
+                    self.render(ctx, output, draw_cursor, &mut |elem| {
+                        elements.push(elem);
+                    });
+                    elements
+                })
+            };
 
             let (damage, states) = s.damage_tracker.damage_output(1, elements).unwrap();
             let Some(damage) = damage else {
@@ -5905,7 +5964,7 @@ impl Niri {
             };
 
             // Convert from Physical coordinates back to Buffer coordinates.
-            let physical_size = transform.transform_size(size);
+            let physical_size = transform.transform_size(cap_size);
             let damage: Vec<Rectangle<i32, BufferCoords>> = damage
                 .iter()
                 .map(|dmg| {
@@ -5916,7 +5975,7 @@ impl Niri {
 
             let frame = s.pending_frame.take().unwrap();
             let buffer = frame.buffer();
-            let buffer_size = Size::<i32, BufferCoords>::from((size.w, size.h));
+            let buffer_size = Size::<i32, BufferCoords>::from((cap_size.w, cap_size.h));
             let capture_buffer = image_copy_capture_impl::capture_buffer(
                 &buffer,
                 buffer_size,
@@ -5925,7 +5984,7 @@ impl Niri {
             let Some(capture_buffer) = capture_buffer else {
                 frame.fail(CaptureFailureReason::BufferConstraints);
                 // Report full damage next time.
-                s.damage_tracker = OutputDamageTracker::new(size, scale, transform);
+                s.damage_tracker = OutputDamageTracker::new(cap_size, scale, transform);
                 continue;
             };
 
@@ -5966,7 +6025,7 @@ impl Niri {
                     warn!("error rendering for image copy capture: {err:?}");
                     frame.fail(CaptureFailureReason::Unknown);
                     // Report full damage next time.
-                    s.damage_tracker = OutputDamageTracker::new(size, scale, transform);
+                    s.damage_tracker = OutputDamageTracker::new(cap_size, scale, transform);
                 }
             }
         }

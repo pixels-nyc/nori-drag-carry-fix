@@ -13,15 +13,12 @@
 use std::sync::Arc;
 
 use smithay::output::{Output, WeakOutput};
-use smithay::reexports::wayland_protocols::ext::image_capture_source::v1::server::{
-    ext_foreign_toplevel_image_capture_source_manager_v1::{
-        self, ExtForeignToplevelImageCaptureSourceManagerV1,
-    },
-    ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+use smithay::reexports::wayland_protocols::ext::image_capture_source::v1::server::ext_foreign_toplevel_image_capture_source_manager_v1::{
+    self, ExtForeignToplevelImageCaptureSourceManagerV1,
 };
 use smithay::reexports::wayland_protocols::ext::foreign_toplevel_list::v1::server::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
+use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New};
 use smithay::wayland::image_capture_source::{
     ImageCaptureSource, ImageCaptureSourceData, ImageCaptureSourceHandler,
 };
@@ -30,7 +27,7 @@ use smithay::wayland::{Dispatch2, GlobalDispatch2};
 use crate::protocols::EmptyData;
 
 pub struct ToplevelCaptureSourceManagerState {
-    display: DisplayHandle,
+    _display: DisplayHandle,
 }
 
 #[derive(Clone)]
@@ -56,7 +53,7 @@ impl ToplevelCaptureSourceManagerState {
         display.create_global::<D, ExtForeignToplevelImageCaptureSourceManagerV1, _>(1, global_data);
 
         Self {
-            display: display.clone(),
+            _display: display.clone(),
         }
     }
 }

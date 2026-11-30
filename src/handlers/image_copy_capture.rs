@@ -138,6 +138,40 @@ pub fn output_capture_constraints(
     })
 }
 
+/// Buffer constraints for a single-toplevel capture, sized to the window.
+pub fn toplevel_capture_constraints(
+    renderer: &GlesRenderer,
+    render_node: Option<DrmNode>,
+    size: Size<i32, BufferCoords>,
+) -> Option<BufferConstraints> {
+    let dma = (|| {
+        let node = render_node?;
+        let egl = renderer.egl_context();
+        let mut formats: Vec<(Fourcc, Vec<Modifier>)> = Vec::new();
+        for format in egl.dmabuf_render_formats().iter() {
+            match formats.iter_mut().find(|(code, _)| *code == format.code) {
+                Some((_, modifiers)) => modifiers.push(format.modifier),
+                None => formats.push((format.code, vec![format.modifier])),
+            }
+        }
+        if formats.is_empty() {
+            return None;
+        }
+        formats.sort_by_key(|(code, _)| match code {
+            Fourcc::Xrgb8888 => 0,
+            Fourcc::Argb8888 => 1,
+            _ => 2,
+        });
+        Some(DmabufConstraints { node, formats })
+    })();
+
+    Some(BufferConstraints {
+        size,
+        shm: vec![wl_shm::Format::Xrgb8888],
+        dma,
+    })
+}
+
 /// Buffer constraints for capturing the cursor of an output. Argb8888 since it has alpha.
 pub fn cursor_capture_constraints(niri: &Niri, output: &Output) -> BufferConstraints {
     BufferConstraints {
@@ -317,6 +351,24 @@ impl ImageCopyCaptureHandler for State {
         let output = source_output(source)?;
         if !self.niri.output_state.contains_key(&output) {
             return None;
+        }
+
+        // Toplevel source: size the capture to the window, not the output.
+        if let Some(surface) = crate::protocols::toplevel_capture_source::toplevel_source_surface(source) {
+            if let Some((mapped, _)) = self.niri.layout.find_window_and_output(&surface) {
+                use crate::layout::LayoutElement;
+                let scale: Scale<f64> = output.current_scale().fractional_scale().into();
+                let phys = mapped.size().to_f64().to_physical(scale);
+                let w = (phys.w.ceil() as i32).max(1);
+                let h = (phys.h.ceil() as i32).max(1);
+                let size = Size::<i32, BufferCoords>::from((w, h));
+                let render_node = self.backend.primary_render_node();
+                return self.backend
+                    .with_primary_renderer(|renderer| {
+                        toplevel_capture_constraints(renderer, render_node, size)
+                    })
+                    .flatten();
+            }
         }
 
         let render_node = self.backend.primary_render_node();
