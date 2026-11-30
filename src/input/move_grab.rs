@@ -82,8 +82,19 @@ impl MoveGrab {
         (self.gesture == GestureState::ViewOffset).then_some(&self.start_output)
     }
 
+    /// Return niri's IPC `MappedId` (matching `niri msg -j windows` and
+    /// `MoveWindowToWorkspace`), falling back to Smithay's `Window::id()`.
+    fn mapped_win_id(&self, data: &State) -> u64 {
+        data.niri
+            .layout
+            .windows()
+            .find(|(_, mapped)| mapped.window == self.window)
+            .map(|(_, mapped)| mapped.id().get())
+            .unwrap_or_else(|| self.window.id() as u64)
+    }
+
     fn window_drag_info(&self, data: &State) -> (u64, String, String, i32, i32) {
-        let win_id = self.window.id() as u64;
+        let win_id = self.mapped_win_id(data);
         let size = self.window.geometry().size;
         let (app_id, title) = self
             .window
@@ -113,7 +124,7 @@ impl MoveGrab {
     }
 
     fn on_ungrab(&mut self, data: &mut State) {
-        let win_id = self.window.id() as u64;
+        let win_id = self.mapped_win_id(data);
         let layout = &mut data.niri.layout;
         match self.gesture {
             GestureState::Recognizing => {
@@ -295,7 +306,7 @@ impl MoveGrab {
                 if due {
                     let size = crate::utils::output_size(&output);
                     if size.w > 0.0 && size.h > 0.0 {
-                        let win_id = self.window.id() as u64;
+                        let win_id = self.mapped_win_id(data);
                         data.niri.nori_dnd.note_window_drag_motion(
                             win_id,
                             (pos_within_output.x / size.w).clamp(0.0, 1.0),
