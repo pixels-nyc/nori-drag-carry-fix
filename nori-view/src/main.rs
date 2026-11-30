@@ -782,13 +782,10 @@ impl DndSockParser {
 }
 
 /// Portal capture: single-toplevel capture via ext_foreign_toplevel_list_v1 +
-/// ext_foreign_toplevel_image_capture_source_manager_v1, presented on
-/// host_display (--host-display, preferring it over WAYLAND_DISPLAY) as a
-/// windowed xdg_toplevel.
+/// ext_foreign_toplevel_image_capture_source_manager_v1 on the SOURCE slot
+/// connection (TargetState). Selection lives in PortalWanted.
 #[derive(Default)]
 struct PortalCapture {
-    wanted_title: Option<String>,
-    host_display: String,
     toplevel_list: Option<ExtForeignToplevelListV1>,
     toplevel_source_mgr: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
     /// Per-handle metadata keyed by ObjectId so multiple toplevels arriving in
@@ -2071,6 +2068,9 @@ struct TargetState {
     ext_source_mgr: Option<ExtOutputImageCaptureSourceManagerV1>,
     ext_session_done: bool,
     ext_session_stopped: bool,
+    /// Session-negotiated buffer size (BufferSize event). Toplevel
+    /// captures report the window size, not the full output size.
+    ext_session_size: Option<(u32, u32)>,
     linux_dmabuf: Option<ZwpLinuxDmabufV1>,
     linux_drm_syncobj: Option<WpLinuxDrmSyncobjManagerV1>,
     dmabuf_feedback: FeedbackCollector,
@@ -2313,6 +2313,9 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for TargetState {
             }
             ext_image_copy_capture_session_v1::Event::Stopped => {
                 state.ext_session_stopped = true;
+            }
+            ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
+                state.ext_session_size = Some((width, height));
             }
             _ => {}
         }
@@ -2631,6 +2634,7 @@ fn main() -> Result<()> {
         ext_source_mgr: None,
         ext_session_done: false,
         ext_session_stopped: false,
+        ext_session_size: None,
         linux_dmabuf: None,
         linux_drm_syncobj: None,
         dmabuf_feedback: FeedbackCollector::default(),
@@ -2946,9 +2950,12 @@ fn main() -> Result<()> {
         }
     }
 
-    // Allocate 4 Zero-Copy DMA-BUF Buffers (Quad Buffering with Host Release Tracking)
-    let buffer_width = target_state.width;
-    let buffer_height = target_state.height;
+    // Allocate 4 Zero-Copy DMA-BUF Buffers (Quad Buffering with Host Release Tracking).
+    // Size from the session-negotiated BufferSize (toplevel captures report
+    // the window size); fall back to the full output size.
+    let (buffer_width, buffer_height) = target_state
+        .ext_session_size
+        .unwrap_or((target_state.width, target_state.height));
 
     let mut buffers: Vec<DmaBuffer> = Vec::new();
     const NUM_BUFFERS: usize = 4;
@@ -3082,8 +3089,21 @@ fn main() -> Result<()> {
             (),
         );
         target_queue.roundtrip(&mut target_state)?;
+        // Wait for the session Done (which carries BufferSize): toplevel
+        // captures report the window size, and buffers must match it.
+        if !target_state.ext_session_done && !target_state.ext_session_stopped {
+            for _ in 0..50 {
+                target_queue.roundtrip(&mut target_state)?;
+                if target_state.ext_session_done || target_state.ext_session_stopped {
+                    break;
+                }
+            }
+        }
         if !target_state.ext_session_stopped {
             println!("[nori-view] Capture backend: ext_image_copy_capture_v1 (persistent session)");
+            if let Some((sw, sh)) = target_state.ext_session_size {
+                println!("[nori-view] Capture backend: session buffer size {sw}x{sh}");
+            }
             CaptureBackend::ExtImageCopy { _source: source, session }
         } else {
             session.destroy();

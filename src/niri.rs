@@ -5848,10 +5848,29 @@ impl Niri {
         use crate::render_helpers::surface::push_elements_from_surface_tree;
         use smithay::backend::renderer::element::Kind;
 
+        // CSD windows carry invisible shadow margins in their geometry;
+        // offset by -geometry.loc so the visible content aligns to (0, 0)
+        // without clipping the bottom/right edge. SSD windows have a
+        // zero loc and render unchanged.
+        let offset = self
+            .layout
+            .find_window_and_output(surface)
+            .map(|(mapped, _)| {
+                mapped
+                    .window
+                    .geometry()
+                    .loc
+                    .to_f64()
+                    .to_physical(scale)
+                    .to_i32_round()
+                    .upscale(-1)
+            })
+            .unwrap_or_else(|| Point::<i32, Physical>::from((0, 0)));
+
         push_elements_from_surface_tree(
             ctx.renderer,
             surface,
-            Point::<i32, Physical>::from((0, 0)),
+            offset,
             scale,
             1.0,
             Kind::Unspecified,
@@ -5927,6 +5946,15 @@ impl Niri {
 
             let draw_cursor = s.session.draw_cursor();
             // Toplevel captures render per-session (single window at origin);
+            // Toplevel sources must NEVER fall back to full-output render:
+            // if the window unmapped, the source surface resolves but the
+            // window is gone — rendering the desktop would re-open the
+            // hall-of-mirrors. Fail the frame so the portal stops cleanly.
+            if toplevel_surface.is_some() && toplevel_win_size.is_none() {
+                let frame = s.pending_frame.take().unwrap();
+                frame.fail(CaptureFailureReason::Stopped);
+                continue;
+            }
             // output captures share the cached full-output elements.
             let toplevel_elements;
             let elements: &Vec<OutputRenderElements<GlesRenderer>> = if toplevel_surface.is_some() && toplevel_win_size.is_some() {
