@@ -3283,7 +3283,6 @@ impl Niri {
             layer_map.arrange();
         }
 
-        crate::layer::prune_expired_sticky_holds(output, self.clock.now());
         self.layout.update_output_size(output);
 
         if let Some(state) = self.output_state.get_mut(output) {
