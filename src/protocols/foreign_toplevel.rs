@@ -99,9 +99,19 @@ impl ForeignToplevelManagerState {
     ) -> Option<(WlSurface, Output)> {
         for (surface, data) in &self.toplevels {
             if data.ext_list_instances.iter().any(|h| h == handle) {
-                return data.output.clone().map(|output| (surface.clone(), output));
+                let out = data.output.clone().map(|output| (surface.clone(), output));
+                tracing::warn!(
+                    "toplevel_capture: resolved handle title={:?} output={:?}",
+                    data.title,
+                    out.as_ref().map(|(_, o)| o.name())
+                );
+                return out;
             }
         }
+        tracing::warn!(
+            "toplevel_capture: NO match for handle ({} toplevels tracked)",
+            self.toplevels.len()
+        );
         None
     }
 }
